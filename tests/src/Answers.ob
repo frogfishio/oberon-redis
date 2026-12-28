@@ -1,0 +1,121 @@
+MODULE Answers;
+(* Replies for the client, by hand and by chance, each with its trace: what the client must make of it. *)
+IMPORT Check, Text;
+
+VAR chance: INTEGER;
+
+(* Park and Miller's generator. *)
+PROCEDURE Below(n: INTEGER): INTEGER;
+BEGIN chance := chance * 48271 MOD 2147483647
+RETURN chance MOD n
+END Below;
+
+PROCEDURE One(b: INTEGER): BYTES;
+VAR block: ARRAY 1 OF BYTE;
+BEGIN block[0] := b
+RETURN BYTES(block)
+END One;
+
+PROCEDURE Ascii(s: STRING): BYTES;
+RETURN Text.Encode(s)
+END Ascii;
+
+PROCEDURE Bulk(data: BYTES; VAR wire: BYTES; VAR trace: STRING);
+BEGIN
+  wire := wire + (Ascii("$" + Text.FromInt(LEN(data)) + "\r\n") + data + Ascii("\r\n"));
+  trace := trace + ("B" + Check.Hex(data) + ";")
+END Bulk;
+
+PROCEDURE Number(digits: STRING; VAR wire: BYTES; VAR trace: STRING);
+BEGIN wire := wire + Ascii(":" + digits + "\r\n"); trace := trace + ("I" + digits + ";")
+END Number;
+
+PROCEDURE Array(count: INTEGER; VAR wire: BYTES; VAR trace: STRING);
+BEGIN wire := wire + Ascii("*" + Text.FromInt(count) + "\r\n"); trace := trace + ("A" + Text.FromInt(count) + ";")
+END Array;
+
+PROCEDURE Null(VAR wire: BYTES; VAR trace: STRING);
+BEGIN wire := wire + Ascii("$-1\r\n"); trace := trace + "N;"
+END Null;
+
+(* sent is what the server says, and shown what a reader of the message must see. *)
+PROCEDURE Error(sent: BYTES; shown: STRING; VAR wire: BYTES; VAR trace: STRING);
+BEGIN wire := wire + (Ascii("-") + sent + Ascii("\r\n")); trace := trace + ("E" + Check.Hex(Ascii(shown)) + ";")
+END Error;
+
+(* Up to 20 pieces: letters, control characters, a letter outside ASCII, and halves of one, which make the whole
+   text unreadable as UTF-8. Then each byte outside ASCII is shown as "?". *)
+PROCEDURE Line(error: BOOLEAN; VAR wire: BYTES; VAR trace: STRING);
+CONST Plain = "abc XYZ:$*+-0129";
+VAR sent: BYTES; fine, broken: STRING; count, i, pick: INTEGER; valid: BOOLEAN;
+BEGIN
+  CASE Below(4) OF 0: count := 0 | 1: count := 1 | 2: count := 5 | 3: count := 20 END;
+  valid := TRUE;
+  FOR i := 1 TO count DO
+    pick := Below(24);
+    IF pick < 16 THEN sent := sent + Ascii(STR(Plain[pick])); fine := fine + STR(Plain[pick]); broken := broken + STR(Plain[pick])
+    ELSIF pick < 18 THEN sent := sent + One(0); fine := fine + "?"; broken := broken + "?"
+    ELSIF pick < 20 THEN sent := sent + One(127); fine := fine + "?"; broken := broken + "?"
+    ELSIF pick < 23 THEN sent := sent + (One(195) + One(169)); fine := fine + "\u{E9}"; broken := broken + "??"
+    ELSE sent := sent + (One(195) + One(65)); valid := FALSE; broken := broken + "?A"
+    END
+  END;
+  IF ~error THEN wire := wire + (Ascii("+") + sent + Ascii("\r\n")); trace := trace + ("S" + Check.Hex(sent) + ";")
+  ELSIF valid THEN Error(sent, fine, wire, trace)
+  ELSE Error(sent, broken, wire, trace)
+  END
+END Line;
+
+PROCEDURE Value(depth: INTEGER; VAR wire: BYTES; VAR trace: STRING);
+VAR n, i: INTEGER; data: BYTES;
+BEGIN
+  IF depth > 0 THEN n := Below(8) ELSE n := Below(6) END;
+  CASE n OF
+    0: Null(wire, trace)
+  | 1: Number(Text.FromInt(Below(2000001) - 1000000), wire, trace)
+  | 2, 3:
+      CASE Below(6) OF 0: n := 0 | 1: n := 1 | 2: n := 2 | 3: n := 9 | 4: n := 11 | 5: n := 30 END;
+      FOR i := 1 TO n DO CASE Below(4) OF 0: data := data + One(Below(256)) | 1: data := data + One(13) | 2: data := data + One(10) | 3: data := data + One(0) END END;
+      Bulk(data, wire, trace)
+  | 4: Line(FALSE, wire, trace)
+  | 5: Line(TRUE, wire, trace)
+  | 6, 7: n := Below(5); IF n = 4 THEN n := 5 END; Array(n, wire, trace); FOR i := 1 TO n DO Value(depth - 1, wire, trace) END
+  END
+END Value;
+
+PROCEDURE Tell(VAR wire: BYTES; VAR trace: STRING);
+BEGIN Check.Answer(wire, trace); wire := BYTES(""::bytes); trace := ""
+END Tell;
+
+PROCEDURE Run*;
+VAR wire, data, all: BYTES; trace, long: STRING; i: INTEGER;
+BEGIN
+  chance := 20261226;
+  Null(wire, trace); Tell(wire, trace);
+  Array(0, wire, trace); Tell(wire, trace);
+  Array(1, wire, trace); Null(wire, trace); Tell(wire, trace);
+  Array(2, wire, trace); Array(0, wire, trace); Array(1, wire, trace); Array(0, wire, trace); Tell(wire, trace);
+  Number("-9223372036854775808", wire, trace); Tell(wire, trace);
+  Number("9223372036854775807", wire, trace); Tell(wire, trace);
+  Bulk(data, wire, trace); Tell(wire, trace);
+  wire := Ascii("+\r\n"); trace := "S;"; Tell(wire, trace);
+  Error(Ascii("ERR x"), "ERR x", wire, trace); Tell(wire, trace);
+  Error(Ascii("WRONGTYPE Operation against a key"), "WRONGTYPE Operation against a key", wire, trace); Tell(wire, trace);
+  Array(2, wire, trace); Error(Ascii("ERR inside"), "ERR inside", wire, trace); Number("1", wire, trace); Tell(wire, trace);
+  (* A message is shown up to its 1000th character. *)
+  FOR i := 1 TO 999 DO long := long + "x" END;
+  Error(Ascii(long + "yz"), long + "y", wire, trace); Tell(wire, trace);
+  Error(Ascii("ERR \u{E9}\u{85}\u{20AC}"), "ERR \u{E9}?\u{20AC}", wire, trace); Tell(wire, trace);
+  Error(Ascii("ERR ") + (One(195) + Ascii("(")), "ERR ?(", wire, trace); Tell(wire, trace);
+  FOR i := 0 TO 255 DO data := data + One(i) END; FOR i := 1 TO 40 DO all := all + data END;
+  Bulk(all, wire, trace); Tell(wire, trace);
+  Array(1500, wire, trace); FOR i := 0 TO 1499 DO Number(Text.FromInt(i), wire, trace) END; Tell(wire, trace);
+  Array(300, wire, trace);
+  FOR i := 0 TO 299 DO
+    Array(2, wire, trace); Bulk(Ascii("k" + Text.FromInt(i)), wire, trace);
+    Array(2, wire, trace); Number(Text.FromInt(i), wire, trace); Null(wire, trace)
+  END;
+  Tell(wire, trace);
+  FOR i := 1 TO 120 DO Value(4, wire, trace); Tell(wire, trace) END
+END Run;
+END Answers.

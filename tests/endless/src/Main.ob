@@ -1,0 +1,19 @@
+MODULE Main;
+(* The end that longestMillis sets holds also when the server sends and takes without a pause, so that the client never has
+   to wait. The server is tests/endless/provider, and without it this does not compile. *)
+IMPORT Full, Redis, TCP := Net.TCP;
+
+PROCEDURE main(): INTEGER;
+VAR db: Redis.Client; o: Redis.Options; cmd: Redis.Command; reply: Redis.Reply; i: INTEGER; block: ARRAY 65536 OF BYTE; large: BYTES;
+BEGIN
+  ASSERT(TCP.StandInOfThisTest); Full.Run;
+  Redis.Defaults(o); o.maxElements := 2147483647; o.timeoutMillis := 200; o.longestMillis := 200;
+  ASSERT(Redis.ConnectWith(db, "127.0.0.1", 1, o) = Redis.Ok);
+  Redis.Start(cmd, "PING"); ASSERT(Redis.Call(db, cmd, reply) = Redis.Timeout); ASSERT(Redis.Uncertain(db) = 1); Redis.Close(db);
+  (* 16 MiB take the server two seconds. All of it moves the deadline, but not that end. *)
+  FOR i := 1 TO 256 DO large := large + BYTES(block) END;
+  ASSERT(Redis.ConnectWith(db, "127.0.0.1", 1, o) = Redis.Ok); Redis.Start(cmd, "SET"); Redis.Add(cmd, "k");
+  Redis.AddBytes(cmd, large); ASSERT(Redis.Call(db, cmd, reply) = Redis.Timeout); ASSERT(Redis.Uncertain(db) = 0); Redis.Close(db)
+RETURN 0
+END main;
+END Main.

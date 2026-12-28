@@ -1,0 +1,170 @@
+MODULE Oracle;
+(* A second reader of RESP2. It shares nothing with the library: it has the whole input at hand and reads it
+   recursively, where the library reads any piece of it with a state machine.
+
+   A trace is one mark for each element: N, I<number>, S<hex>, E<hex>, B<hex>, A<count>, each with ";" after it,
+   and "." after each complete reply. The place of a failure is the offset of the first byte that cannot be
+   accepted. *)
+
+CONST Size* = 4096;
+      Ok = 0; TooLarge = 4; Truncated = 5; Corrupt = 6; Unsupported = 7;   (* as in Redis.RESP *)
+      CR = 13; LF = 10;
+
+TYPE Block* = ARRAY Size OF BYTE;
+     Limits* = RECORD depth*, elements*, text*, bulk*, bytes*: INTEGER END;
+
+VAR data: Block; used, at, start, elements, status: INTEGER; limits: Limits; trace: Block; size: INTEGER;
+
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.depth := 32; limits.elements := 1048576; limits.text := 65536; limits.bulk := 67108864; limits.bytes := 67108864
+END Defaults;
+
+PROCEDURE Put(c: INTEGER);
+BEGIN trace[size] := c; INC(size)
+END Put;
+
+PROCEDURE PutHex(b: INTEGER);
+CONST Digits = "0123456789abcdef"::bytes;
+BEGIN Put(Digits[b DIV 16]); Put(Digits[b MOD 16])
+END PutHex;
+
+(* A number is copied from the input, without its sign or zeros in front that mean nothing. *)
+PROCEDURE PutNumber(first, stop: INTEGER);
+VAR negative: BOOLEAN;
+BEGIN
+  negative := data[first] = ORD("-"); IF negative OR (data[first] = ORD("+")) THEN INC(first) END;
+  WHILE (first < stop - 1) & (data[first] = ORD("0")) DO INC(first) END;
+  IF negative & (data[first] # ORD("0")) THEN Put(ORD("-")) END;
+  WHILE first < stop DO Put(data[first]); INC(first) END
+END PutNumber;
+
+(* Is there a byte to look at? *)
+PROCEDURE Peek(): BOOLEAN;
+BEGIN
+  IF at >= used THEN status := Truncated ELSIF at - start >= limits.bytes THEN status := TooLarge END
+RETURN status = Ok
+END Peek;
+
+PROCEDURE Expect(b: INTEGER);
+BEGIN
+  IF (status = Ok) & Peek() THEN IF data[at] = b THEN INC(at) ELSE status := Corrupt END END
+END Expect;
+
+PROCEDURE Digit(b: INTEGER): BOOLEAN;
+RETURN (b >= ORD("0")) & (b <= ORD("9"))
+END Digit;
+
+(* Does the number at first..stop-1 fit in 64 bits? By its digits, as text. *)
+PROCEDURE Fits(first, stop: INTEGER): BOOLEAN;
+CONST Most = "9223372036854775807"::bytes; Least = "9223372036854775808"::bytes;
+VAR negative, fits: BOOLEAN; i, want: INTEGER;
+BEGIN
+  negative := data[first] = ORD("-"); IF ~Digit(data[first]) THEN INC(first) END;
+  WHILE (first < stop - 1) & (data[first] = ORD("0")) DO INC(first) END;
+  fits := stop - first <= 19;
+  IF stop - first = 19 THEN
+    i := 0; WHILE (i < 18) & (data[first + i] = Most[i]) DO INC(i) END;
+    IF negative THEN want := Least[i] ELSE want := Most[i] END;
+    fits := data[first + i] <= want
+  END
+RETURN fits
+END Fits;
+
+(* Digits up to CR, whose LF is left. A length is digits or exactly -1. *)
+PROCEDURE Number(length: BOOLEAN; VAR first, stop: INTEGER);
+VAR n: INTEGER; fine: BOOLEAN;
+BEGIN
+  first := at;
+  WHILE (status = Ok) & Peek() & (data[at] # CR) DO
+    n := at - first;
+    IF Digit(data[at]) THEN fine := ~length OR (n = 0) OR Digit(data[first]) OR (n = 1) & (data[at] = ORD("1"))
+    ELSE fine := (n = 0) & ((data[at] = ORD("-")) OR ~length & (data[at] = ORD("+")))
+    END;
+    IF fine & (n < 20) THEN INC(at) ELSE status := Corrupt END
+  END;
+  IF status = Ok THEN
+    stop := at;
+    IF stop = first THEN status := Corrupt
+    ELSIF ~Digit(data[stop - 1]) THEN status := Corrupt
+    ELSIF ~Fits(first, stop) THEN status := Corrupt
+    ELSE INC(at); IF Peek() THEN IF data[at] # LF THEN status := Corrupt END END
+    END
+  END
+END Number;
+
+(* The value of a length, cut off far above every limit. *)
+PROCEDURE Count(first, stop: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := 0;
+  WHILE first < stop DO
+    IF n < 1000000000000 THEN n := 10 * n + data[first] - ORD("0") END;
+    INC(first)
+  END
+RETURN n
+END Count;
+
+PROCEDURE Line;
+VAR n: INTEGER;
+BEGIN
+  n := 0;
+  WHILE (status = Ok) & Peek() & (data[at] # CR) DO
+    IF data[at] = LF THEN status := Corrupt
+    ELSIF n >= limits.text THEN status := TooLarge
+    ELSE PutHex(data[at]); INC(n); INC(at)
+    END
+  END;
+  IF status = Ok THEN INC(at); Expect(LF) END
+END Line;
+
+PROCEDURE Element(depth: INTEGER);
+VAR c, n, first, stop, mark, i: INTEGER;
+BEGIN
+  mark := size;
+  IF Peek() THEN
+    c := data[at];
+    IF (c = ORD("+")) OR (c = ORD("-")) THEN
+      INC(at); IF c = ORD("+") THEN Put(ORD("S")) ELSE Put(ORD("E")) END; Line; Put(ORD(";"));
+      IF status # Ok THEN size := mark END
+    ELSIF (c = ORD(":")) OR (c = ORD("$")) OR (c = ORD("*")) THEN
+      INC(at); Number(c # ORD(":"), first, stop);
+      IF status = Ok THEN
+        IF c = ORD(":") THEN INC(at); Put(ORD("I")); PutNumber(first, stop); Put(ORD(";"))
+        ELSIF data[first] = ORD("-") THEN INC(at); Put(ORD("N")); Put(ORD(";"))
+        ELSE
+          n := Count(first, stop);
+          IF c = ORD("$") THEN
+            IF (n > limits.bulk) OR (at + 1 - start + n + 2 > limits.bytes) THEN status := TooLarge
+            ELSE
+              INC(at); Put(ORD("B"));
+              IF used - at < n THEN at := used; status := Truncated
+              ELSE FOR i := 1 TO n DO PutHex(data[at]); INC(at) END
+              END;
+              Expect(CR); Expect(LF); Put(ORD(";"));
+              IF status # Ok THEN size := mark END
+            END
+          ELSIF (depth >= limits.depth) OR (elements + n > limits.elements) THEN status := TooLarge
+          ELSE
+            INC(at); INC(elements, n); Put(ORD("A")); PutNumber(first, stop); Put(ORD(";"));
+            WHILE (n > 0) & (status = Ok) DO Element(depth + 1); DEC(n) END
+          END
+        END
+      END
+    ELSIF (c = ORD("_")) OR (c = ORD("#")) OR (c = ORD(",")) OR (c = ORD("(")) OR (c = ORD("!")) OR (c = ORD("="))
+       OR (c = ORD("%")) OR (c = ORD("~")) OR (c = ORD(">")) OR (c = ORD("|")) THEN status := Unsupported
+    ELSE status := Corrupt
+    END
+  END
+END Element;
+
+(* The trace of wire[0..count), the status and the offset where reading stopped. *)
+PROCEDURE Read*(wire: Block; count: INTEGER; l: Limits; VAR told: Block; VAR length, end, place: INTEGER);
+BEGIN
+  data := wire; used := count; limits := l; at := 0; status := Ok; size := 0;
+  WHILE (status = Ok) & (at < used) DO
+    start := at; elements := 0; Element(0);
+    IF status = Ok THEN Put(ORD(".")) END
+  END;
+  told := trace; length := size; end := status; place := at
+END Read;
+END Oracle.

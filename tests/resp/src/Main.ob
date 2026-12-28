@@ -1,0 +1,96 @@
+MODULE Main;
+(* The codec alone, also without a heap. *)
+IMPORT R := Redis.RESP, Bytes, Check, Cases;
+
+(* The first example of the plan for this library: a key with a zero byte. *)
+PROCEDURE Command;
+CONST Want = "*2\r\n$3\r\nGET\r\n$3\r\nA\0B\r\n"::bytes;
+VAR out: ARRAY 22 OF BYTE; part: Bytes.Range; used, i: INTEGER;
+BEGIN
+  part.count := 3;
+  ASSERT(R.BeginCommand(out, used, 2) = R.Ok); ASSERT(R.Argument(out, used, "GET"::bytes, part) = R.Ok);
+  ASSERT(R.Argument(out, used, "A\0B"::bytes, part) = R.Ok); ASSERT((used = 22) & (LEN(Want) = 22));
+  FOR i := 0 TO 21 DO ASSERT(out[i] = Want[i]) END
+END Command;
+
+PROCEDURE Room;
+VAR out: ARRAY 9 OF BYTE; part: Bytes.Range; used, i: INTEGER;
+BEGIN
+  (* An argument of 3 bytes takes 9. *)
+  part.start := 1; part.count := 3; out[0] := 7;
+  used := 1; ASSERT(R.Argument(out, used, "abcde"::bytes, part) = R.NoSpace);
+  ASSERT((used = 1) & (out[0] = 7)); FOR i := 1 TO 8 DO ASSERT(out[i] = 0) END;
+  used := 0; ASSERT(R.Argument(out, used, "abcde"::bytes, part) = R.Ok);
+  ASSERT((used = 9) & (out[4] = ORD("b")) & (out[6] = ORD("d")));
+  ASSERT(R.EndArgument(out, used) = R.NoSpace); used := 8; ASSERT(R.EndArgument(out, used) = R.NoSpace);
+  used := 7; ASSERT((R.EndArgument(out, used) = R.Ok) & (used = 9));
+  used := 6; ASSERT((R.BeginCommand(out, used, 1) = R.NoSpace) & (used = 6));
+  used := 5; ASSERT((R.BeginCommand(out, used, 1) = R.Ok) & (used = 9))
+END Room;
+
+PROCEDURE Refusals;
+VAR out: ARRAY 64 OF BYTE; part: Bytes.Range; used: INTEGER;
+BEGIN
+  ASSERT(R.BeginCommand(out, used, 0) = R.InvalidRange);
+  ASSERT(R.BeginCommand(out, used, R.MaxArguments + 1) = R.TooLarge);
+  ASSERT(R.BeginArgument(out, used, -1) = R.InvalidRange);
+  ASSERT(R.BeginArgument(out, used, R.MaxArgument + 1) = R.TooLarge);
+  part.start := 2; part.count := 2; ASSERT(R.Argument(out, used, "abc"::bytes, part) = R.InvalidRange);
+  part.count := -1; ASSERT(R.Argument(out, used, "abc"::bytes, part) = R.InvalidRange);
+  ASSERT((used = 0) & (out[0] = 0));
+  part.start := 0; part.count := 1;
+  used := -1; ASSERT(R.BeginCommand(out, used, 1) = R.InvalidRange); ASSERT(R.EndArgument(out, used) = R.InvalidRange);
+  ASSERT(R.Argument(out, used, "abc"::bytes, part) = R.InvalidRange); ASSERT(used = -1);
+  used := 65; ASSERT(R.BeginArgument(out, used, 1) = R.InvalidRange); ASSERT(R.EndArgument(out, used) = R.InvalidRange);
+  ASSERT(R.Argument(out, used, "abc"::bytes, part) = R.InvalidRange); ASSERT(used = 65);
+  used := 0;
+  ASSERT(R.BeginCommand(out, used, R.MaxArguments) = R.Ok); ASSERT(R.BeginArgument(out, used, R.MaxArgument) = R.Ok)
+END Refusals;
+
+PROCEDURE Bad(VAR r: R.Reader; depth, elements, text, bulk, bytes: INTEGER);
+VAR l: R.Limits;
+BEGIN
+  l.maxDepth := depth; l.maxElements := elements; l.maxText := text; l.maxBulk := bulk; l.maxBytes := bytes;
+  ASSERT(R.SetLimits(r, l) = R.InvalidRange)
+END Bad;
+
+(* A fresh reader has the default limits, refused limits change nothing, and a
+   range outside the array is refused without harm. *)
+PROCEDURE Fresh;
+VAR r: R.Reader; e: R.Event; rest: Bytes.Range;
+BEGIN
+  rest.count := 7; ASSERT(R.Next(r, ":12\r\n"::bytes, rest, e) = R.InvalidRange);
+  ASSERT((rest.count = 7) & (e.kind = R.Null) & ~e.done);
+  rest.start := 1; rest.count := -1; ASSERT(R.Next(r, ":12\r\n"::bytes, rest, e) = R.InvalidRange);
+  rest.start := 0; rest.count := 2; ASSERT(R.Next(r, ":12\r\n"::bytes, rest, e) = R.NeedMore);
+  ASSERT(R.Finish(r) = R.Truncated);
+  Bad(r, 33, 0, 0, 0, 0); Bad(r, -1, 0, 0, 0, 0); Bad(r, 0, -1, 0, 0, 0); Bad(r, 0, 0, -1, 0, 0);
+  Bad(r, 0, 0, 0, R.MaxLength + 1, 0); Bad(r, 0, 0, 0, 0, -1);
+  rest.count := 3; ASSERT(R.Next(r, ":12\r\n"::bytes, rest, e) = R.Ok);
+  ASSERT((e.kind = R.Integer) & (e.value = 12) & e.done & (e.depth = 0) & (R.Position(r) = 5));
+  rest.count := 0; ASSERT(R.Next(r, ":12\r\n"::bytes, rest, e) = R.NeedMore); ASSERT(e.value = 12);
+  ASSERT(R.Finish(r) = R.Ok)
+END Fresh;
+
+(* Depth is told, and only the final event of a reply is done. *)
+PROCEDURE Depths;
+CONST Wire = "*2\r\n*1\r\n+a\r\n$1\r\nb\r\n"::bytes;
+VAR r: R.Reader; e: R.Event; rest: Bytes.Range;
+BEGIN
+  rest.count := LEN(Wire);
+  ASSERT((R.Next(r, Wire, rest, e) = R.Ok) & (e.kind = R.Array) & (e.depth = 0) & e.last & ~e.done);
+  ASSERT((R.Next(r, Wire, rest, e) = R.Ok) & (e.kind = R.Array) & (e.depth = 1) & ~e.done);
+  ASSERT((R.Next(r, Wire, rest, e) = R.Ok) & (e.kind = R.Simple) & (e.depth = 2) & ~e.done);
+  ASSERT((R.Next(r, Wire, rest, e) = R.Ok) & (e.kind = R.Bulk) & (e.depth = 1) & e.done & (Wire[e.part.start] = ORD("b")));
+  ASSERT(R.Next(r, Wire, rest, e) = R.NeedMore)
+END Depths;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  Command; Room; Refusals; Fresh; Depths; Cases.Run;
+  ASSERT((Check.readings = 507) & (Check.writings = 44));
+  FOR i := R.TooLarge TO R.Unsupported DO ASSERT(Check.ends[i] >= 10) END
+RETURN 0
+END main;
+END Main.

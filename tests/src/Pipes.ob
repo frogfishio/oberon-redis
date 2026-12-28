@@ -1,0 +1,80 @@
+MODULE Pipes;
+(* Pipelines: the order of the answers, and which commands may have run. *)
+IMPORT Redis, Peer, Text;
+
+CONST Size = 23;  (* bytes of one command made by Queue *)
+
+VAR db: Redis.Client;
+
+PROCEDURE Queue(count: INTEGER);
+VAR cmd: Redis.Command; i: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO
+    Redis.Start(cmd, "ECHO"); Redis.AddInt(cmd, 100 + i); ASSERT(Redis.Queue(db, cmd) = Redis.Ok)
+  END;
+  ASSERT(Redis.Pending(db) = count)
+END Queue;
+
+PROCEDURE Want(status, want: INTEGER; reply: Redis.Reply; value: INTEGER);
+VAR n: INTEGER;
+BEGIN
+  ASSERT(Peer.Is(status, want));
+  IF want = Redis.Ok THEN ASSERT((Redis.AsInt(reply, n) = Redis.Ok) & (n = value)) END
+END Want;
+
+PROCEDURE Order;
+VAR reply: Redis.Reply; cmd: Redis.Command; value, heard: STRING; i: INTEGER;
+BEGIN
+  Peer.Open(db); ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.InvalidState));
+  Queue(3);
+  (* Any other call would take an answer that is not its own. *)
+  ASSERT(Peer.Is(Redis.Get(db, "k", value), Redis.InvalidState)); Redis.Start(cmd, "PING");
+  ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.InvalidState)); ASSERT(Redis.Pending(db) = 3);
+  Peer.Answer(3 * Size, ":0\r\n-ERR second\r\n:2\r\n");
+  Want(Redis.Receive(db, reply), Redis.Ok, reply, 0); ASSERT(Redis.Pending(db) = 2);
+  Want(Redis.Receive(db, reply), Redis.ServerError, reply, 0); ASSERT(Redis.Message(db) = "ERR second");
+  ASSERT((Redis.AsInt(reply, i) = Redis.Ok) & (i = 0));
+  (* More can be added while answers are waiting. It leaves with the next Receive, before its answer is in the script. *)
+  ASSERT(Redis.Queue(db, cmd) = Redis.Ok);
+  Want(Redis.Receive(db, reply), Redis.Ok, reply, 2); heard := Peer.Heard();
+  FOR i := 0 TO 2 DO ASSERT(Text.Contains(heard, "$3\r\n" + Text.FromInt(100 + i) + "\r\n")) END;
+  ASSERT(Text.StartsWith(heard, "*2\r\n$4\r\nECHO\r\n$3\r\n100\r\n*2\r\n$4\r\nECHO\r\n$3\r\n101\r\n"));
+  Peer.Leaves; Peer.Answer(14, "+PONG\r\n"); ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Ok)); ASSERT(Peer.Heard() = "*1\r\n$4\r\nPING\r\n");
+  ASSERT((Redis.AsText(reply, value) = Redis.Ok) & (value = "PONG"));
+  ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.InvalidState)); ASSERT(Redis.Pending(db) = 0);
+  (* Queued and never received: never sent. *)
+  Queue(2); Peer.HearAll; Peer.Go; Redis.Close(db); ASSERT(Peer.Heard() = "")
+END Order;
+
+(* Five commands went out and the server stops after two answers. *)
+PROCEDURE Stops(answers: STRING; reason: INTEGER);
+VAR reply: Redis.Reply;
+BEGIN
+  Peer.Scene("Pipes.Stops, " + answers);
+  Peer.Open(db); Queue(5); Peer.Hear(5 * Size); Peer.Say(answers); Peer.Hang; Peer.Go;
+  Want(Redis.Receive(db, reply), Redis.Ok, reply, 0); Want(Redis.Receive(db, reply), Redis.Ok, reply, 1);
+  ASSERT(Redis.Uncertain(db) = 0);
+  ASSERT(Peer.Is(Redis.Receive(db, reply), reason)); ASSERT(Redis.Uncertain(db) = 3); ASSERT(Redis.Pending(db) = 0);
+  IF reason = Redis.Lost THEN
+    ASSERT(Redis.Explain(db, reason) = Redis.Describe(reason) + " 3 commands may or may not have run.")
+  END;
+  ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Lost)); ASSERT(Redis.Uncertain(db) = 3);
+  ASSERT(LEN(Peer.Heard()) = 5 * Size);
+  Redis.Close(db); ASSERT(Redis.Uncertain(db) = 0); ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Closed))
+END Stops;
+
+(* The server only says that no more comes, and does not close. What the system does not take whole is in tests/endless. *)
+PROCEDURE Deaf;
+VAR reply: Redis.Reply;
+BEGIN
+  Peer.Open(db); Queue(2); Peer.Hear(Size); Peer.Say(":0\r\n"); Peer.Finish; Peer.Go;
+  Want(Redis.Receive(db, reply), Redis.Ok, reply, 0);
+  ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Lost)); ASSERT(Redis.Uncertain(db) = 1); ASSERT(LEN(Peer.Heard()) = Size); Redis.Close(db)
+END Deaf;
+
+PROCEDURE Run*;
+BEGIN
+  Peer.Scene("Pipes.Order"); Order; Stops(":0\r\n:1\r\n", Redis.Lost); Stops(":0\r\n:1\r\n:", Redis.Lost); Stops(":0\r\n:1\r\n:x\r\n", Redis.Corrupt);
+  Peer.Scene("Pipes.Deaf"); Deaf
+END Run;
+END Pipes.

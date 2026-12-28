@@ -1,0 +1,113 @@
+MODULE Check;
+(* Redis.RESP against a second reader and writer, with the input cut in every way. *)
+IMPORT O := Oracle, M := Maker, R := Redis.RESP, Bytes, Buf, Fmt := IO.Fmt;
+
+TYPE Block = O.Block;
+
+VAR limits: R.Limits; readings*, writings*: INTEGER;
+    ends*: ARRAY 8 OF INTEGER;   (* how many inputs ended with each status *)
+
+PROCEDURE Put(VAR out: Block; VAR used: INTEGER; c: INTEGER);
+BEGIN ASSERT(Buf.AppendByte(out, used, c))
+END Put;
+
+PROCEDURE PutHex(VAR out: Block; VAR used: INTEGER; b: INTEGER);
+CONST Digits = "0123456789abcdef"::bytes;
+BEGIN Put(out, used, Digits[b DIV 16]); Put(out, used, Digits[b MOD 16])
+END PutHex;
+
+PROCEDURE PutInt(VAR out: Block; VAR used: INTEGER; n: INTEGER);
+VAR digits: ARRAY 20 OF BYTE; part: Bytes.Range;
+BEGIN
+  part.count := Fmt.Decimal(digits, n); ASSERT(Buf.AppendRange(out, used, digits, part))
+END PutInt;
+
+PROCEDURE Same(e, f: R.Event): BOOLEAN;
+RETURN (e.kind = f.kind) & (e.value = f.value) & (e.part.start = f.part.start)
+     & (e.part.count = f.part.count) & (e.last = f.last) & (e.depth = f.depth) & (e.done = f.done)
+END Same;
+
+(* Read data[0..used), first bytes at first and then step at a time. The trace, the
+   status and the place must be those of the other reader. *)
+PROCEDURE Read(data: Block; used, first, step: INTEGER; trace: Block; length, status, place: INTEGER);
+VAR r: R.Reader; e, keep: R.Event; rest: Bytes.Range; out: Block; open: BOOLEAN;
+    at, n, got, i, whole, mark, count: INTEGER;
+BEGIN
+  ASSERT(R.SetLimits(r, limits) = R.Ok); n := first;
+  REPEAT
+    IF n > used - at THEN n := used - at END;
+    rest.start := at; rest.count := n;
+    REPEAT
+      keep := e; got := R.Next(r, data, rest, e);
+      IF got # R.Ok THEN ASSERT(Same(e, keep))
+      ELSE
+        ASSERT(e.last OR ~e.done & (e.part.count > 0));
+        IF ~open THEN
+          mark := whole; count := 0;
+          CASE e.kind OF
+            R.Null: Put(out, whole, 78)
+          | R.Integer: Put(out, whole, 73); PutInt(out, whole, e.value)
+          | R.Array: Put(out, whole, 65); PutInt(out, whole, e.value)
+          | R.Simple: Put(out, whole, 83)
+          | R.Error: Put(out, whole, 69)
+          | R.Bulk: Put(out, whole, 66)
+          END
+        END;
+        FOR i := e.part.start TO e.part.start + e.part.count - 1 DO PutHex(out, whole, data[i]) END;
+        INC(count, e.part.count); open := ~e.last;
+        IF e.last THEN
+          ASSERT((e.kind # R.Bulk) OR (e.value = count));
+          Put(out, whole, 59); IF e.done THEN Put(out, whole, 46) END
+        END
+      END
+    UNTIL got # R.Ok;
+    ASSERT((got # R.NeedMore) OR (rest.count = 0) & (rest.start = at + n));
+    INC(at, n); n := step
+  UNTIL (got # R.NeedMore) OR (at = used);
+  IF open THEN whole := mark END;
+  ASSERT(R.Finish(r) = status); ASSERT(R.Position(r) = place);
+  IF got # R.NeedMore THEN
+    ASSERT((got = status) & (rest.start = place));
+    (* A failure is final. *)
+    ASSERT((R.Next(r, data, rest, e) = status) & (rest.start = place))
+  END;
+  ASSERT(whole = length);
+  FOR i := 0 TO whole - 1 DO ASSERT(out[i] = trace[i]) END;
+  (* The same reader works again after Reset. *)
+  R.Reset(r); ASSERT((R.Finish(r) = R.Ok) & (R.Position(r) = 0))
+END Read;
+
+PROCEDURE Reading*(wire: Block; used: INTEGER; l: O.Limits);
+VAR trace: Block; length, status, place, cut: INTEGER;
+BEGIN
+  limits.maxDepth := l.depth; limits.maxElements := l.elements; limits.maxText := l.text;
+  limits.maxBulk := l.bulk; limits.maxBytes := l.bytes;
+  O.Read(wire, used, l, trace, length, status, place);
+  Read(wire, used, 1, 1, trace, length, status, place);
+  FOR cut := 0 TO used DO Read(wire, used, cut, used, trace, length, status, place) END;
+  INC(readings); INC(ends[status])
+END Reading;
+
+(* A command of count arguments with any bytes, written by the library in two ways and by Maker. *)
+PROCEDURE Writing*(count: INTEGER);
+VAR arg, out, parts: Block; used, other, i, k: INTEGER; part: Bytes.Range;
+BEGIN
+  M.Clear; M.Head(42, count);
+  ASSERT(R.BeginCommand(out, used, count) = R.Ok); ASSERT(R.BeginCommand(parts, other, count) = R.Ok);
+  FOR i := 1 TO count DO
+    CASE M.Below(8) OF
+      0: part.count := 0 | 1: part.count := 1 | 2: part.count := 9 | 3: part.count := 10
+    | 4: part.count := 11 | 5: part.count := 40 | 6: part.count := 99 | 7: part.count := 100
+    END;
+    part.start := M.Below(3); M.Head(36, part.count);
+    FOR k := part.start TO part.start + part.count - 1 DO arg[k] := M.Below(256); M.Byte(arg[k]) END;
+    M.Byte(13); M.Byte(10);
+    ASSERT(R.Argument(out, used, arg, part) = R.Ok);
+    ASSERT(R.BeginArgument(parts, other, part.count) = R.Ok);
+    ASSERT(Buf.AppendRange(parts, other, arg, part)); ASSERT(R.EndArgument(parts, other) = R.Ok)
+  END;
+  ASSERT((used = M.used) & (other = M.used));
+  FOR i := 0 TO used - 1 DO ASSERT((out[i] = M.wire[i]) & (parts[i] = M.wire[i])) END;
+  INC(writings)
+END Writing;
+END Check.

@@ -1,0 +1,48 @@
+MODULE Silent;
+(* An address on this machine that does not answer: connecting to 127.0.0.2 hangs.
+   macOS has no such address and drops what is sent there. Linux has it, so there a
+   listener with a short queue that nobody empties takes it: once the queue is full,
+   every further connection is dropped. (macOS would reset it, so that alone is not
+   enough.) Begin makes sure that a connection hangs before a test relies on it. *)
+IMPORT TCP := Net.TCP, IP := Net.IP, S := Net.Status, E := Host.Events, Time, IO;
+
+CONST Most = 32;    (* more than either system lets wait *)
+
+VAR listener: TCP.Listener; listens: BOOLEAN; waiting: ARRAY Most OF TCP.Stream; tried: INTEGER;
+
+(* TRUE if the connection is made within half a second. *)
+PROCEDURE Made(VAR stream: TCP.Stream; to: IP.Endpoint): BOOLEAN;
+VAR events: E.Handle; clock: Time.Clock; due, now: Time.Instant; delay, left: Time.Duration; code, rc, key, flags: INTEGER;
+BEGIN
+  code := TCP.Connect(stream, to);
+  IF code = IO.WouldBlock THEN
+    ASSERT(S.FromHost(E.Create(events)) = IO.Ok); ASSERT(TCP.Watch(events, stream, TCP.Writable, 1) = IO.Ok);
+    Time.Now(clock, now); ASSERT(Time.Milliseconds(500, delay)); ASSERT(Time.Deadline(now, delay, due));
+    REPEAT
+      Time.Now(clock, now); Time.Remaining(now, due, left);
+      rc := S.FromHost(E.Wait(events, Time.WaitMillis(left), key, flags)); ASSERT((rc = IO.Ok) OR (rc = IO.WouldBlock));
+      IF rc = IO.Ok THEN code := TCP.Finish(stream) END
+    UNTIL (code # IO.WouldBlock) OR Time.Expired(now, due);
+    ASSERT(TCP.Unwatch(events, stream) = IO.Ok); ASSERT(S.FromHost(E.Close(events)) = IO.Ok)
+  END;
+  ASSERT((code = IO.Ok) OR (code = IO.WouldBlock))    (* a refusal is an answer *)
+RETURN code = IO.Ok
+END Made;
+
+(* From here on 127.0.0.2 hangs at this port. *)
+PROCEDURE Begin*(port: INTEGER);
+VAR address: IP.Address; here: IP.Endpoint;
+BEGIN
+  ASSERT(IP.Parse("127.0.0.2", address)); ASSERT(IP.MakeEndpoint(address, port, here));
+  listens := TCP.Listen(listener, here, 1) = IO.Ok;
+  tried := 1;
+  WHILE Made(waiting[tried - 1], here) DO ASSERT(listens & (tried < Most)); INC(tried) END
+END Begin;
+
+PROCEDURE End*;
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO tried - 1 DO ASSERT(TCP.Close(waiting[i]) = IO.Ok) END;
+  IF listens THEN ASSERT(TCP.CloseListener(listener) = IO.Ok) END
+END End;
+END Silent.

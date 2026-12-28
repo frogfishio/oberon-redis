@@ -1,0 +1,134 @@
+MODULE Maker;
+(* Replies by chance, as a server writes them, and what harm may come to them on the way. *)
+IMPORT O := Oracle;
+
+VAR wire*: O.Block; used*: INTEGER;   (* the last input *)
+    needs*: O.Limits;                 (* the smallest limits that accept all replies in it *)
+    chance, elements: INTEGER;
+
+(* Park and Miller's generator. *)
+PROCEDURE Below*(n: INTEGER): INTEGER;
+BEGIN chance := chance * 48271 MOD 2147483647
+RETURN chance MOD n
+END Below;
+
+PROCEDURE Seed*(n: INTEGER);
+BEGIN chance := n
+END Seed;
+
+(* One of these bytes. *)
+PROCEDURE Of(bytes: ARRAY OF BYTE): INTEGER;
+RETURN bytes[Below(LEN(bytes))]
+END Of;
+
+PROCEDURE Byte*(b: INTEGER);
+BEGIN wire[used] := b; INC(used)
+END Byte;
+
+PROCEDURE Say*(bytes: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(bytes) - 1 DO Byte(bytes[i]) END
+END Say;
+
+PROCEDURE Line;
+BEGIN Byte(13); Byte(10)
+END Line;
+
+(* The digits of n, which is not negative. *)
+PROCEDURE Digits(n: INTEGER);
+BEGIN IF n >= 10 THEN Digits(n DIV 10) END; Byte(48 + n MOD 10)
+END Digits;
+
+PROCEDURE Head*(sign, n: INTEGER);
+BEGIN Byte(sign); Digits(n); Line
+END Head;
+
+PROCEDURE Raise(VAR need: INTEGER; n: INTEGER);
+BEGIN IF n > need THEN need := n END
+END Raise;
+
+PROCEDURE Number;
+BEGIN
+  Byte(58);
+  CASE Below(6) OF
+    0: Byte(48)
+  | 1: Byte(49)
+  | 2: Say("-1"::bytes)
+  | 3: Say("9223372036854775807"::bytes)
+  | 4: Say("-9223372036854775808"::bytes)
+  | 5: IF Below(2) = 0 THEN Byte(45) END; Digits(1 + Below(1000000))
+  END;
+  Line
+END Number;
+
+(* Any bytes, often those that end lines, after their number. *)
+PROCEDURE Bulk;
+VAR n, i, pick: INTEGER;
+BEGIN
+  CASE Below(6) OF 0: n := 0 | 1: n := 1 | 2: n := 2 | 3: n := 9 | 4: n := 11 | 5: n := 30 END;
+  Raise(needs.bulk, n); Head(36, n);
+  FOR i := 1 TO n DO
+    pick := Below(4); IF pick = 0 THEN Byte(Below(256)) ELSIF pick = 1 THEN Byte(13) ELSIF pick = 2 THEN Byte(10) ELSE Byte(0) END
+  END;
+  Line
+END Bulk;
+
+PROCEDURE Simple(sign: INTEGER);
+VAR n, i: INTEGER;
+BEGIN
+  CASE Below(4) OF 0: n := 0 | 1: n := 1 | 2: n := 5 | 3: n := 20 END;
+  Raise(needs.text, n); Byte(sign);
+  FOR i := 1 TO n DO Byte(Of("abc XYZ:$*+-0129\0\u{7F}\u{E9}"::bytes)) END;
+  Line
+END Simple;
+
+(* A value inside depth arrays, with arrays in it while depth is below deepest. *)
+PROCEDURE Value(depth, deepest: INTEGER);
+VAR pick, n, i: INTEGER;
+BEGIN
+  IF depth < deepest THEN pick := Below(8) ELSE pick := Below(6) END;
+  CASE pick OF
+    0: Say("$-1\r\n"::bytes)
+  | 1: Number
+  | 2, 3: Bulk
+  | 4: Simple(43)
+  | 5: Simple(45)
+  | 6, 7:
+      n := Below(5); IF n = 4 THEN n := 5 END;
+      INC(elements, n); Raise(needs.depth, depth + 1); Head(42, n);
+      FOR i := 1 TO n DO Value(depth + 1, deepest) END
+  END
+END Value;
+
+PROCEDURE Clear*;
+VAR none: O.Limits;
+BEGIN used := 0; needs := none
+END Clear;
+
+PROCEDURE Replies*(count: INTEGER);
+VAR i, start: INTEGER;
+BEGIN
+  Clear;
+  FOR i := 1 TO count DO
+    start := used; elements := 0; Value(0, 3); Raise(needs.elements, elements); Raise(needs.bytes, used - start)
+  END
+END Replies;
+
+(* Change, drop or insert a byte, cut the end off, or turn a bit around. *)
+PROCEDURE Damage*;
+VAR times, at, i, pick: INTEGER;
+BEGIN
+  times := Below(3); IF times = 0 THEN times := 1 END;
+  WHILE times > 0 DO
+    at := Below(used); pick := Below(5);
+    IF pick = 0 THEN wire[at] := Of("\r\n+-:$*0123459_#,(!=%~>|\0 "::bytes)
+    ELSIF (pick = 1) & (used > 1) THEN FOR i := at TO used - 2 DO wire[i] := wire[i + 1] END; DEC(used)
+    ELSIF pick = 2 THEN FOR i := used TO at + 1 BY -1 DO wire[i] := wire[i - 1] END; wire[at] := Of("\r\n-+1905$*:"::bytes); INC(used)
+    ELSIF (pick = 3) & (at > 0) THEN used := at
+    ELSE i := 1; pick := Below(8); WHILE pick > 0 DO i := 2 * i; DEC(pick) END;
+      IF wire[at] DIV i MOD 2 = 1 THEN wire[at] := wire[at] - i ELSE wire[at] := wire[at] + i END
+    END;
+    DEC(times)
+  END
+END Damage;
+END Maker.

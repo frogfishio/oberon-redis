@@ -1,0 +1,163 @@
+MODULE Meanwhile;
+(* What the server did while nobody used the connection, noticed by the next call before a byte of it goes out. With a real connection
+   nobody can say when such a thing has arrived. The stand-in says it: TCP.Arrive. *)
+IMPORT Redis, TCP := Net.TCP, Text;
+
+CONST Get = 20;   (* the bytes of GET k *)
+      Login = 31;   (* the bytes of AUTH s3cretWord *) Password = "s3cretWord";
+
+VAR db: Redis.Client; value: STRING;
+
+PROCEDURE Raw(text: STRING): BYTES;
+RETURN Text.Encode(text)
+END Raw;
+
+PROCEDURE Open(password: STRING);
+VAR o: Redis.Options;
+BEGIN Redis.Defaults(o); o.password := password; ASSERT(Redis.ConnectWith(db, "127.0.0.1", 2, o) = Redis.Ok)
+END Open;
+
+(* The connection is over, certainly nothing ran, and nothing was sent after the first bytes. *)
+PROCEDURE Over(bytes: INTEGER);
+BEGIN
+  ASSERT(Redis.Uncertain(db) = 0); (* nothing ran *) ASSERT((LEN(TCP.Got()) = bytes) & (Redis.Pending(db) = 0) & (value = "old"));
+  ASSERT(Redis.Get(db, "k", value) = Redis.Lost); ASSERT((Redis.Uncertain(db) = 0) & (LEN(TCP.Got()) = bytes))
+END Over;
+
+(* The server hung up, without a word or with one, or said something else. After the first the system still takes bytes, so a client that
+   does not look sends them. *)
+PROCEDURE Idle;
+BEGIN
+  TCP.Script; TCP.Rest; TCP.Pause(200); TCP.End; Open(""); TCP.Arrive; value := "old";
+  ASSERT(Redis.Get(db, "k", value) = Redis.Lost); Over(0); ASSERT(Redis.Message(db) = "");
+  (* The same variable can connect again, without Close. *)
+  TCP.Script; TCP.Rest; TCP.Say(Raw("-ERR max number of clients reached\r\n")); TCP.Pause(200); TCP.Hang; Open(""); TCP.Arrive;
+  ASSERT(Redis.Get(db, "k", value) = Redis.Lost); (* with a word *)
+  ASSERT(Redis.Explain(db, Redis.Lost) = "The connection to the server is lost. It said: ERR max number of clients reached"); Over(0);
+  TCP.Script; TCP.Rest; TCP.Pause(200); TCP.Say(Raw("+OK\r\n")); Open(""); TCP.Arrive;
+  ASSERT(Redis.Get(db, "k", value) = Redis.Corrupt); (* an answer to nothing *) Over(0); Redis.Close(db)
+END Idle;
+
+(* An answer too many, that comes with the right one or later. It is not taken for the answer to the next command. *)
+PROCEDURE Extra(later: BOOLEAN);
+BEGIN
+  TCP.Script; TCP.Hear(Get); TCP.Say(Raw("$1\r\na\r\n")); IF later THEN TCP.Rest; TCP.Pause(200) END; TCP.Say(Raw("$1\r\nb\r\n")); Open("");
+  ASSERT((Redis.Get(db, "k", value) = Redis.Ok) & (value = "a")); IF later THEN TCP.Arrive END; value := "old";
+  ASSERT(Redis.Get(db, "k", value) = Redis.Corrupt); (* one too many *) Over(Get); Redis.Close(db)
+END Extra;
+
+(* The last word of a server repeats the password. *)
+PROCEDURE Goodbye;
+CONST Gone = "ERR (left out: it may repeat a password)";
+BEGIN
+  TCP.Script; TCP.Hear(Login); TCP.Say(Raw("+OK\r\n")); TCP.Rest; TCP.Say(Raw("-ERR bye s3cretWord\r\n")); TCP.Pause(200); TCP.Hang; Open("s3cretWord"); TCP.Arrive; value := "old";
+  ASSERT(Redis.Set(db, "k", "v") = Redis.Lost); ASSERT(Redis.Message(db) = Gone); (* goodbye *)
+  ASSERT(Text.EndsWith(Redis.Explain(db, Redis.Lost), " It said: " + Gone)); Over(Login); Redis.Close(db)
+END Goodbye;
+
+(* Only a part of the last word has arrived. The client does not wait for the rest. It is the same end as with all of it, but a part is
+   not told, because it could end in the middle of a password. *)
+PROCEDURE Goodbyes(words: STRING; ends: BOOLEAN);
+BEGIN
+  TCP.Script; TCP.Hear(Login); TCP.Say(Raw("+OK\r\n")); TCP.Rest; TCP.Pause(200); TCP.Say(Raw(words)); IF ends THEN TCP.End END; Open(Password); TCP.Arrive; value := "old";
+  ASSERT(Redis.Get(db, "k", value) = Redis.Lost); (* half a goodbye *)
+  ASSERT(Redis.Message(db) = ""); (* not whole, not told *) ASSERT(Redis.Explain(db, Redis.Lost) = Redis.Describe(Redis.Lost)); Over(Login); Redis.Close(db)
+END Goodbyes;
+
+PROCEDURE Half;
+VAR n: INTEGER; part: STRING;
+BEGIN
+  Goodbyes("-", FALSE); Goodbyes("-ERR ma", FALSE); Goodbyes("-ERR max number of clients reached\r", FALSE);
+  FOR n := 0 TO LEN(Password) - 1 DO part := part + STR(Password[n]); Goodbyes("-ERR bye " + part, FALSE); Goodbyes("-ERR bye " + part, TRUE) END;
+  (* Half of anything else is no goodbye. *)
+  TCP.Script; TCP.Rest; TCP.Say(Raw("+O")); Open(""); TCP.Arrive; value := "old"; ASSERT(Redis.Get(db, "k", value) = Redis.Corrupt); ASSERT(Redis.Message(db) = ""); Over(0); Redis.Close(db)
+END Half;
+
+(* The answer to the login repeats the password, and is cut in it: by the end of the connection, or only by two readings. *)
+PROCEDURE Parts;
+VAR o: Redis.Options; n, i: INTEGER; first, second: STRING;
+BEGIN
+  Redis.Defaults(o); o.password := Password;
+  FOR n := 1 TO LEN(Password) - 1 DO
+    first := ""; second := ""; FOR i := 0 TO LEN(Password) - 1 DO IF i < n THEN first := first + STR(Password[i]) ELSE second := second + STR(Password[i]) END END;
+    TCP.Script; TCP.Hear(Login); TCP.Say(Raw("-ERR bad " + first)); TCP.End;
+    ASSERT(Redis.ConnectWith(db, "127.0.0.1", 2, o) = Redis.Lost); ASSERT(Redis.Message(db) = "");
+    TCP.Script; TCP.Hear(Login); TCP.Say(Raw("-ERR bad " + first)); TCP.Pause(10); TCP.Say(Raw(second + "\r\n"));
+    ASSERT(Redis.ConnectWith(db, "127.0.0.1", 2, o) # Redis.Ok); ASSERT(Redis.Message(db) = "ERR (left out: it may repeat a password)") (* in two parts *)
+  END
+END Parts;
+
+(* What the client itself cuts off: a first word that is no code, and what is longer than MaxMessage. No beginning of the password is left. *)
+PROCEDURE Limits;
+VAR n: INTEGER; long: STRING;
+  PROCEDURE Refused(words: STRING): STRING;
+  VAR told: STRING;
+  BEGIN
+    TCP.Script; TCP.Hear(Login); TCP.Say(Raw("+OK\r\n")); TCP.Take; TCP.Say(Raw("-" + words + "\r\n")); Open(Password);
+    ASSERT(Redis.Set(db, "k", "v") = Redis.ServerError); told := Redis.Message(db); Redis.Close(db)
+  RETURN told
+  END Refused;
+BEGIN
+  FOR n := 1 TO 16 DO
+    ASSERT(Text.Repeat("X", n, long)); ASSERT(Refused(long + Password + " no") = "(left out: it may repeat a password)") (* no code *)
+  END;
+  FOR n := Redis.MaxMessage - 14 TO Redis.MaxMessage - 3 DO
+    ASSERT(Text.Repeat("x", n, long)); ASSERT(Refused("ERR " + long + Password) = "ERR (left out: it may repeat a password)") (* at the end of what is told *)
+  END
+END Limits;
+
+(* ACL SETUSER with a sign forgotten: the server repeats the whole word. What is certainly a rule is told. *)
+PROCEDURE Rules;
+CONST Gone = "ERR (left out: it may repeat a password)";
+VAR words, word: STRING; i, n: INTEGER;
+
+  PROCEDURE Told(rule, word: STRING): STRING;
+  VAR cmd: Redis.Command; reply: Redis.Reply; told: STRING;
+  BEGIN
+    TCP.Script; TCP.Take; TCP.Say(Raw("-ERR Error in ACL SETUSER modifier '" + word + "': Syntax error\r\n")); Open("");
+    Redis.Start(cmd, "ACL"); Redis.Add(cmd, "setuser"); Redis.Add(cmd, "bobby"); Redis.Add(cmd, rule); Redis.Add(cmd, word);
+    ASSERT(Redis.Call(db, cmd, reply) = Redis.ServerError); told := Redis.Message(db); Redis.Close(db)
+  RETURN told
+  END Told;
+
+  PROCEDURE Shown(rule, word: STRING): BOOLEAN;
+  RETURN Told(rule, word) = "ERR Error in ACL SETUSER modifier '" + (word + "': Syntax error")
+  END Shown;
+
+  PROCEDURE Alone;
+  VAR cmd: Redis.Command; reply: Redis.Reply;
+  BEGIN
+    TCP.Script; TCP.Take; TCP.Say(Raw("-ERR wrong number of arguments for 'AUTH' command\r\n")); Open(""); Redis.Start(cmd, "AUTH");
+    ASSERT(Redis.Call(db, cmd, reply) = Redis.ServerError); ASSERT(Redis.Message(db) = "ERR wrong number of arguments for 'AUTH' command"); (* no password here *) Redis.Close(db)
+  END Alone;
+BEGIN
+  ASSERT(Told("on", "hunter2secret") = Gone); (* the sign was forgotten *) ASSERT(Told("on", ">hunter2secret") = Gone); ASSERT(Told("hunter2secret", "hunter2") = Gone); ASSERT(Told("on", "@hunter2") = Gone);
+  ASSERT(Shown("on", "+@everything")); (* a rule *) ASSERT(Shown("NoPass", "~keys*")); ASSERT(Shown("allkeys", "-@nothing")); ASSERT(Shown("skip-sanitize-payload", "%RX~keys")); ASSERT(Shown("on", ")"));
+  words := " on off nopass resetpass reset clearselectors allkeys resetkeys allchannels resetchannels allcommands nocommands sanitize-payload skip-sanitize-payload ";
+  FOR i := 1 TO LEN(words) - 1 DO IF words[i] # " " THEN word := word + STR(words[i]) ELSE INC(n); ASSERT(Shown("on", word)); (* each known word *) word := "" END END; ASSERT(n = 14);
+  Alone
+END Rules;
+
+(* AUTH misspelled: the server names the command and repeats the arguments. The name is told, in both ways of writing it. *)
+PROCEDURE Misspelled;
+VAR long: STRING;
+
+  PROCEDURE Told(words: STRING): STRING;
+  VAR cmd: Redis.Command; reply: Redis.Reply; told: STRING;
+  BEGIN
+    TCP.Script; TCP.Take; TCP.Say(Raw("-" + words + "\r\n")); Open("");
+    Redis.Start(cmd, "AUHT"); Redis.Add(cmd, "hunter2"); ASSERT(Redis.Call(db, cmd, reply) = Redis.ServerError); told := Redis.Message(db); Redis.Close(db)
+  RETURN told
+  END Told;
+BEGIN
+  ASSERT(Told("ERR unknown command 'AUHT', with args beginning with: 'hunter2' ") = "ERR unknown command 'AUHT' (left out: it may repeat a password)"); (* the name and no more *)
+  ASSERT(Told("ERR unknown command `AUHT`, with args beginning with: `hunter2`, ") = "ERR unknown command `AUHT` (left out: it may repeat a password)");
+  ASSERT(Told("with args beginning with") = "(left out: it may repeat a password)"); ASSERT(Told("ERR unknown command 'AUHT', with args beginning") = "ERR unknown command 'AUHT', with args beginning");
+  (* No more than MaxMessage characters, the note included. *)
+  ASSERT(Text.Repeat("x", Redis.MaxMessage, long)); ASSERT(Told(long + ", with args beginning with: 'hunter2' ") = "(left out: it may repeat a password)")
+END Misspelled;
+
+PROCEDURE Run*;
+BEGIN Idle; Extra(FALSE); Extra(TRUE); Goodbye; Half; Parts; Limits; Rules; Misspelled
+END Run;
+END Meanwhile.

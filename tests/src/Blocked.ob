@@ -1,0 +1,59 @@
+MODULE Blocked;
+(* The client cannot write on: a real system holds no more. Only for Linux, see Wire.Fits. tests/endless has the same scenes with a
+   stand-in, on every system. *)
+IMPORT Redis, Peer, Wire, Text, Time;
+
+CONST Small = 23; Around = 26;   (* the bytes of ECHO with a number, and around a value of seven digits *)
+
+VAR db: Redis.Client; data: BYTES;
+
+(* longestMillis keeps a client that forgets its time from hanging here. *)
+PROCEDURE Open(timeout, longest: INTEGER);
+VAR o: Redis.Options;
+BEGIN Redis.Defaults(o); o.timeoutMillis := timeout; o.longestMillis := longest; Peer.OpenWith(db, o)
+END Open;
+
+PROCEDURE Queue;
+VAR cmd: Redis.Command;
+BEGIN
+  Redis.Start(cmd, "ECHO"); Redis.AddInt(cmd, 100); ASSERT(Redis.Queue(db, cmd) = Redis.Ok);
+  Redis.Start(cmd, "ECHO"); Redis.AddBytes(cmd, data); ASSERT(Redis.Queue(db, cmd) = Redis.Ok)
+END Queue;
+
+(* The first command is answered, and the second never left whole, so it did not run. *)
+PROCEDURE Cut;
+VAR reply: Redis.Reply; n: INTEGER;
+BEGIN
+  ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Ok)); ASSERT((Redis.AsInt(reply, n) = Redis.Ok) & (n = 0));
+  ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Lost)); ASSERT(Redis.Uncertain(db) = 0); ASSERT(LEN(Peer.Heard()) = Small); Redis.Close(db)
+END Cut;
+
+PROCEDURE Silent;
+VAR clock: Time.Clock; start: Time.Instant; took: Time.Duration;
+BEGIN
+  Open(150, 8000); Time.Now(clock, start); ASSERT(Peer.Is(Redis.SetBytes(db, "k", data), Redis.Timeout));
+  ASSERT(Time.Since(clock, start, took)); ASSERT((Time.InMilliseconds(took) >= 140) & (Time.InMilliseconds(took) < 5000)); ASSERT(Redis.Uncertain(db) = 0); Redis.Close(db)
+END Silent;
+
+(* Both sides send much, and read only after that. *)
+PROCEDURE Together;
+VAR reply: Redis.Reply; long, text: STRING; n: INTEGER;
+BEGIN
+  ASSERT(Text.Repeat("0123456789", LEN(data) DIV 10, long)); Open(60000, 60000); Queue;
+  Peer.Hear(Small); Peer.Say("$" + (Text.FromInt(LEN(long)) + "\r\n")); Peer.Say(long); Peer.Say("\r\n"); Peer.Hear(LEN(data) + Around); Peer.Say(":1\r\n"); Peer.Go;
+  ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Ok)); ASSERT((Redis.AsText(reply, text) = Redis.Ok) & (text = long)); ASSERT(LEN(Peer.Heard()) = Small);
+  ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Ok)); ASSERT((Redis.AsInt(reply, n) = Redis.Ok) & (n = 1)); ASSERT(LEN(Peer.HeardBytes()) = LEN(data) + Around); Redis.Close(db)
+END Together;
+
+PROCEDURE Run*;
+VAR block: ARRAY 65536 OF BYTE; i, size: INTEGER;
+BEGIN
+  IF Wire.TooMany("Blocked", size) THEN
+    FOR i := 1 TO size DIV LEN(block) DO data := data + BYTES(block) END;
+    Peer.Scene("Blocked.Silent"); Silent;
+    Peer.Scene("Blocked, hung up"); Open(60000, 60000); Queue; Peer.Hear(Small); Peer.Say(":0\r\n"); Peer.Pause(100); Peer.Hang; Peer.Go; Cut;
+    Peer.Scene("Blocked, no more comes"); Open(60000, 60000); Queue; Peer.Hear(Small); Peer.Say(":0\r\n"); Peer.Finish; Peer.Go; Cut;
+    Peer.Scene("Blocked.Together"); Together
+  END
+END Run;
+END Blocked.

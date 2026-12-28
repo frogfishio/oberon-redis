@@ -1,0 +1,385 @@
+MODULE Redis;
+IMPORT RESP := Redis.RESP, Stream := TLS.Stream, TCP := Net.TCP, E := Host.Events, S := Net.Status,
+       DNS, Dial := DNS.Dial, IO, B := Bytes, M := Bytes.Managed, Time;
+
+(* The connection itself. Everything here runs against s.due. *)
+
+CONST InputSize = 16384; Token = 1;   (* LIMITS.md#pieces *)
+      MaxSecrets = 1000;   (* LIMITS.md#repeated-passwords *)
+
+TYPE
+  (* out is what is still to send, from byte sent on, and holds inOut whole
+     commands. pending counts every command without an answer, those included.
+     Answers are decoded from three places, in this order: rest, which is a part of
+     input; early from byte taken on, which came in while out was being sent; and
+     the stream. *)
+  State = RECORD
+    id: INTEGER;
+    open, private: BOOLEAN;
+    ended: BOOLEAN;       (* nothing more will arrive *)
+    stuck: BOOLEAN;       (* nothing more can be sent *)
+    stream: Stream.Stream; events: E.Handle;
+    reason: STRING;       (* why TLS failed *)
+    timeout, leastRate, longest, maxSend: INTEGER; due, last: Time.Instant;
+    hasLast: BOOLEAN;     (* last is the end of the call, whatever moves *)
+    ready: BOOLEAN;       (* the login is over; until then nothing moves due *)
+    moved: INTEGER;       (* bytes in this period, sent or received *)
+    out: BYTES; sent, inOut, pending, uncertain: INTEGER;
+    reader: RESP.Reader;
+    input: ARRAY InputSize OF BYTE; rest: B.Range;
+    early: BYTES; taken, maxEarly: INTEGER;
+    secrets: Command;     (* the passwords that were handed in, one an argument *)
+    hushed: BOOLEAN;      (* there were too many to keep *)
+    next: Handle
+  END;
+
+PROCEDURE Limit(s: Handle; bytes, elements: INTEGER);
+VAR limits: RESP.Limits;
+BEGIN
+  s.maxEarly := bytes;
+  RESP.Defaults(limits);
+  limits.maxBytes := bytes; limits.maxBulk := bytes; limits.maxElements := elements;
+  ASSERT(RESP.SetLimits(s.reader, limits) = RESP.Ok)
+END Limit;
+
+(* A new period of the call, but never past its end. *)
+PROCEDURE SetDeadline(s: Handle);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN
+  Time.Now(clock, now); s.moved := 0;
+  ASSERT(Time.Milliseconds(s.timeout, delay)); ASSERT(Time.Deadline(now, delay, s.due));
+  IF s.hasLast & Time.Expired(s.due, s.last) THEN s.due := s.last END
+END SetDeadline;
+
+(* The start of a call. A longestMillis that no clock can count to is no end. *)
+PROCEDURE Begin(s: Handle);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN
+  Time.Now(clock, now); s.hasLast := Time.Milliseconds(s.longest, delay) & Time.Deadline(now, delay, s.last);
+  SetDeadline(s)
+END Begin;
+
+(* Timeout once the deadline has passed. If enough moved before it, there is a new
+   one: the line is slow, but the server is there. Asked after every block, because a
+   stream that is always ready never makes the client wait. The new deadline is looked at
+   as well: at the end that longestMillis sets it has passed already. *)
+PROCEDURE InTime(s: Handle): INTEGER;
+VAR clock: Time.Clock; now: Time.Instant; status: INTEGER;
+BEGIN
+  Time.Now(clock, now);
+  status := Ok;
+  IF Time.Expired(now, s.due) THEN
+    status := Timeout;
+    IF s.ready & (s.moved * 1000 >= s.leastRate * s.timeout) THEN   (* LIMITS.md#usual-times *)
+      SetDeadline(s); IF ~Time.Expired(now, s.due) THEN status := Ok END
+    END
+  END
+RETURN status
+END InTime;
+
+(* Wait until the stream may be ready. Ok, Timeout or Lost. *)
+PROCEDURE Await(s: Handle; interest: INTEGER): INTEGER;
+VAR status, code: INTEGER;
+BEGIN
+  code := Stream.Await(s.events, s.stream, interest, Token, s.due); status := Lost;
+  IF code = IO.Ok THEN status := Ok ELSIF code = Stream.TimedOut THEN status := InTime(s) END
+RETURN status
+END Await;
+
+(* Close the socket. What the system says about that changes nothing for anyone. *)
+PROCEDURE HangUp(s: Handle);
+VAR ignored: INTEGER;
+BEGIN
+  IF s.open THEN
+    s.open := FALSE; IF Stream.IsProtected(s.stream) THEN ignored := Stream.ShutdownWrite(s.stream) END;
+    ignored := Stream.Close(s.stream); ignored := E.Close(s.events)
+  END
+END HangUp;
+
+(* What TLS is to go by. *)
+PROCEDURE Trust(options: Options; VAR o: Stream.Options);
+BEGIN Stream.Defaults(o); o.roots := options.roots
+END Trust;
+
+(* Make TLS, and check that the server is host. Ok, NotSecure, Timeout or Lost. *)
+PROCEDURE Protect(s: Handle; host: STRING; options: Options): INTEGER;
+VAR o: Stream.Options; status, code: INTEGER;
+BEGIN
+  Trust(options, o); status := Ok; code := Stream.Secure(s.stream, host, o, 0); IF code = IO.Ok THEN code := Stream.Finish(s.stream) END;
+  WHILE (status = Ok) & (code = IO.WouldBlock) DO
+    status := Await(s, Stream.Readable); IF status = Ok THEN code := Stream.Finish(s.stream) END
+  END;
+  IF (status = Ok) & (code # IO.Ok) THEN status := NotSecure; s.reason := Stream.Explain(s.stream) END
+RETURN status
+END Protect;
+
+(* Look the address up and connect, see DNS.Dial. With a password that must not leave
+   this machine only loopback addresses are tried, and PlainText means that there is
+   none. Authorities of the caller's own that could not be loaded are told before anything
+   is tried. *)
+PROCEDURE Reach(s: Handle; address: STRING; port: INTEGER; options: Options): INTEGER;
+VAR o: Dial.Options; trust: Stream.Options; report: Dial.Report; tcp: TCP.Stream; status, code, ignored: INTEGER;
+BEGIN
+  status := CannotOpen; Trust(options, trust);
+  IF options.tls & (Stream.CheckRoots(trust, s.reason) # IO.Ok) THEN status := NotSecure
+  ELSIF S.FromHost(E.Create(s.events)) = IO.Ok THEN
+    Dial.Defaults(o); o.millis := options.timeoutMillis; IF s.longest < o.millis THEN o.millis := s.longest END; o.loopbackOnly := (LEN(options.password) > 0) & ~options.allowPlainPassword & ~options.tls;
+    o.lookup.servers := options.nameServers;
+    code := Dial.Connect(tcp, address, port, o, report);
+    IF code = Dial.Ok THEN
+      s.private := options.allowPlainPassword OR options.tls OR report.loopback;
+      IF Stream.Plain(s.stream, tcp) # IO.Ok THEN status := NoMemory; ignored := TCP.Close(tcp); ignored := E.Close(s.events)
+      ELSE
+        s.open := TRUE;
+        IF Stream.Watch(s.events, s.stream, Stream.Writable, Token) = IO.Ok THEN status := Ok END;
+        IF (status = Ok) & options.tls THEN status := Protect(s, address, options) END
+      END
+    ELSE
+      ignored := E.Close(s.events);
+      IF code = Dial.NotAllowed THEN status := PlainText
+      ELSIF code = Dial.NoHost THEN
+        IF (report.lookup = DNS.InvalidName) OR (report.lookup = DNS.NotASCII) THEN status := InvalidAddress
+        ELSIF report.lookup = DNS.InvalidRange THEN status := InvalidRange
+        ELSE status := NoHost END
+      END
+    END
+  END
+RETURN status
+END Reach;
+
+(* Commands without an answer that were handed to the system as a whole. Only those
+   can have run, because the server does not run a part of a command. *)
+PROCEDURE Handed(s: Handle): INTEGER;
+VAR at, whole: INTEGER;
+BEGIN
+  IF s.sent > 0 THEN
+    Skip(s.out, at);
+    WHILE at < s.sent DO INC(whole); Skip(s.out, at) END;
+    IF at = s.sent THEN INC(whole) END
+  END
+RETURN s.pending - (s.inOut - whole)
+END Handed;
+
+(* The connection cannot be used any more, because of reason. *)
+PROCEDURE Die(s: Handle; reason: INTEGER): INTEGER;
+VAR blank: BYTES;
+BEGIN
+  s.uncertain := Handed(s);
+  s.pending := 0; s.out := blank; s.sent := 0; s.inOut := 0;
+  HangUp(s)
+RETURN reason
+END Die;
+
+(* What has arrived on the stream, up to one block. *)
+PROCEDURE Arrived(s: Handle; VAR block: ARRAY OF BYTE; VAR n: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  n := 0; code := IO.End;
+  IF ~s.ended THEN
+    code := Stream.ReadSome(s.stream, block, 0, LEN(block), n); INC(s.moved, n);
+    s.ended := (code # IO.Ok) & (code # IO.WouldBlock)
+  END
+RETURN code
+END Arrived;
+
+(* Put more bytes in input, which is used up. Ok, IO.WouldBlock, or the end. *)
+PROCEDURE Fill(s: Handle): INTEGER;
+VAR code: INTEGER; part: B.Range; blank: BYTES;
+BEGIN
+  s.rest.start := 0;
+  IF s.taken < LEN(s.early) THEN
+    part.start := s.taken; part.count := LEN(s.early) - s.taken;
+    IF part.count > InputSize THEN part.count := InputSize END;
+    ASSERT(M.CopyFrom(s.early, part, s.input, 0)); s.rest.count := part.count; INC(s.taken, part.count);
+    IF s.taken = LEN(s.early) THEN s.early := blank; s.taken := 0 END;
+    code := IO.Ok
+  ELSE code := Arrived(s, s.input, s.rest.count)
+  END
+RETURN code
+END Fill;
+
+(* Where the server begins to repeat the arguments of a command that it does not know: AUTH may be misspelled, and nobody
+   can tell which argument is a password. -1 if it does not. *)
+PROCEDURE Arguments(words: BYTES): INTEGER;
+VAR mark: BYTES; at, k: INTEGER;
+BEGIN
+  mark := Frozen("with args beginning with"::bytes, 24); at := -1;
+  REPEAT INC(at); k := 0; WHILE (k < LEN(mark)) & (at + k < LEN(words)) & (words[at + k] = mark[k]) DO INC(k) END UNTIL (k = LEN(mark)) OR (at >= LEN(words));
+  IF k < LEN(mark) THEN at := -1 END
+RETURN at
+END Arguments;
+
+(* The server's words for Message, which must be whole. If they repeat a part of a password, only the first word is
+   left, which is the code of the error, and that only if it is none itself. A first word that is too long for a code
+   is not told either: cut off, it could end in the first characters of the password. *)
+PROCEDURE Told(s: Handle; words: BYTES): STRING;
+CONST Note = "(left out: it may repeat a password)";
+VAR told: STRING; n: INTEGER;
+BEGIN
+  IF ~s.hushed & ~Repeats(words, s.secrets) THEN
+    n := Arguments(words);
+    IF n < 0 THEN told := Readable(words)
+    ELSE
+      WHILE (n > 0) & ((words[n - 1] = 32) OR (words[n - 1] = 44)) DO DEC(n) END;   (* a blank or a comma *)
+      IF (n > 0) & (n + 1 + LEN(Note) <= MaxMessage) THEN told := Readable(Slice(words, 0, n)) + " " END; told := told + Note
+    END
+  ELSE
+    WHILE (n < LEN(words)) & (n < 16) & (words[n] # 32) DO INC(n) END;   (* LIMITS.md#words-of-commands *)
+    IF ((n = LEN(words)) OR (words[n] = 32)) & ~s.hushed & ~Repeats(Slice(words, 0, n), s.secrets) THEN told := Readable(Slice(words, 0, n)) + " " END;
+    told := told + Note
+  END
+RETURN told
+END Told;
+
+(* Something arrived that no command asked for. A server that refuses the
+   connection, for example because it has too many, says so and closes. If only
+   a part of that is here, it is Lost all the same, but nothing is told: a part
+   could end in the middle of a password, where nobody recognizes it. *)
+PROCEDURE Unasked(VAR db: Client; s: Handle): INTEGER;
+VAR e: RESP.Event; status, code: INTEGER; goodbye: BOOLEAN;
+BEGIN
+  status := Corrupt; goodbye := s.input[s.rest.start] = 45;   (* - *)
+  code := RESP.Next(s.reader, s.input, s.rest, e);
+  IF goodbye & ((code = RESP.Ok) OR (code = RESP.NeedMore)) THEN
+    status := Lost;
+    IF (code = RESP.Ok) & e.done THEN db.message := Told(s, Slice(Frozen(s.input, InputSize), e.part.start, e.part.count)) END
+  END
+RETURN status
+END Unasked;
+
+(* Look before the first byte of a pipeline goes out: a connection that ended
+   while nobody used it is noticed here, when it is certain that nothing ran. *)
+PROCEDURE Probe(VAR db: Client; s: Handle): INTEGER;
+VAR status, ignored: INTEGER;
+BEGIN
+  status := Ok;
+  IF (s.pending = s.inOut) & (s.sent = 0) THEN
+    IF s.rest.count = 0 THEN ignored := Fill(s) END;
+    IF s.rest.count > 0 THEN status := Unasked(db, s)
+    ELSIF s.ended THEN status := Lost
+    END
+  END
+RETURN status
+END Probe;
+
+(* Send all of out. Answers that arrive meanwhile are taken in, because the other
+   side may not read on before it got rid of them. If the stream breaks, there may
+   still be answers to read. *)
+PROCEDURE Flush(s: Handle): INTEGER;
+VAR block: ARRAY InputSize OF BYTE; part: B.Range; status, code, n: INTEGER; blank: BYTES;
+BEGIN
+  status := Ok;
+  WHILE (status = Ok) & ~s.stuck & (s.sent < LEN(s.out)) DO
+    part.start := s.sent; part.count := LEN(s.out) - s.sent;
+    IF part.count > InputSize THEN part.count := InputSize END;
+    ASSERT(M.CopyFrom(s.out, part, block, 0));
+    code := Stream.WriteSome(s.stream, block, 0, part.count, n); INC(s.sent, n); INC(s.moved, n);
+    IF code = IO.WouldBlock THEN
+      IF LEN(s.early) >= s.maxEarly THEN status := Await(s, Stream.Writable)
+      ELSE
+        status := Await(s, Stream.Both);
+        IF status = Ok THEN
+          code := Arrived(s, block, n); s.stuck := s.ended;
+          IF n > 0 THEN s.early := s.early + Frozen(block, n) END
+        END
+      END;
+      IF status = Lost THEN s.stuck := TRUE; status := Ok END
+    ELSIF code # IO.Ok THEN s.stuck := TRUE
+    ELSE status := InTime(s)
+    END
+  END;
+  IF s.sent = LEN(s.out) THEN s.out := blank; s.sent := 0; s.inOut := 0 END
+RETURN status
+END Flush;
+
+(* The bytes of one whole reply. *)
+PROCEDURE Collect(s: Handle; VAR data: BYTES): INTEGER;
+VAR status, code: INTEGER; e: RESP.Event; part: B.Range; piece: BYTES; done: BOOLEAN;
+BEGIN
+  status := Ok;
+  WHILE (status = Ok) & ~done DO
+    part.start := s.rest.start;
+    REPEAT code := RESP.Next(s.reader, s.input, s.rest, e) UNTIL (code # RESP.Ok) OR e.done;
+    IF (code = RESP.Ok) OR (code = RESP.NeedMore) THEN
+      part.count := s.rest.start - part.start;
+      ASSERT(M.FreezeRange(s.input, InputSize, part, piece) = M.Ok); data := data + piece;
+      done := code = RESP.Ok;
+      IF ~done THEN
+        code := Fill(s);
+        IF code = IO.WouldBlock THEN status := Await(s, Stream.Readable)
+        ELSIF code # IO.Ok THEN status := Lost
+        ELSE status := InTime(s)
+        END
+      END
+    ELSIF code = RESP.TooLarge THEN status := TooLarge
+    ELSE status := Corrupt
+    END
+  END
+RETURN status
+END Collect;
+
+(* Append cmd to out. *)
+PROCEDURE Submit(s: Handle; cmd: Command): INTEGER;
+VAR head: ARRAY 32 OF BYTE; n, status: INTEGER;   (* LIMITS.md#short-pieces *)
+BEGIN
+  status := CheckCommand(cmd, s.private);
+  IF status = Ok THEN
+    ASSERT(RESP.BeginCommand(head, n, cmd.count) = RESP.Ok);
+    IF LEN(cmd.data) + n > s.maxSend - LEN(s.out) THEN status := TooLarge
+    ELSE
+      s.out := s.out + (Frozen(head, n) + cmd.data); INC(s.inOut); INC(s.pending);
+      KeepSecrets(cmd, s.secrets, s.hushed)
+    END
+  END
+RETURN status
+END Submit;
+
+(* Send what is waiting and take the next answer. *)
+PROCEDURE Answer(VAR db: Client; s: Handle; VAR reply: Reply): INTEGER;
+VAR status: INTEGER; data, text: BYTES; r: Reply;
+BEGIN
+  db.message := "";
+  status := Probe(db, s);
+  IF status = Ok THEN status := Flush(s) END;
+  IF (status = Ok) & s.stuck & (Handed(s) = 0) THEN status := Lost END;
+  IF status = Ok THEN status := Collect(s, data) END;
+  IF status # Ok THEN status := Die(s, status)
+  ELSE
+    DEC(s.pending); Describing(data, 0, r);
+    IF r.kind = Error THEN
+      text := Slice(data, r.at, r.value); db.message := Told(s, text); status := Classify(text)
+    ELSE reply := r
+    END
+  END
+RETURN status
+END Answer;
+
+PROCEDURE Exchange(VAR db: Client; s: Handle; cmd: Command; VAR reply: Reply): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Submit(s, cmd);
+  IF status = Ok THEN
+    (* The login has what connecting left of its time. *)
+    IF s.ready THEN Begin(s) END;
+    status := Answer(db, s, reply)
+  END
+RETURN status
+END Exchange;
+
+(* The answer must be of this kind, or null for Bulk. Inside MULTI the server says
+   QUEUED instead. Any other answer belongs to some other command. *)
+PROCEDURE Expect(VAR db: Client; s: Handle; reply: Reply; kind: INTEGER): INTEGER;
+VAR status: INTEGER; text: BYTES;
+BEGIN
+  status := Ok;
+  IF reply.kind = Simple THEN
+    text := Slice(reply.data, reply.at, reply.value);
+    IF text = Frozen("QUEUED"::bytes, 6) THEN status := InvalidState
+    ELSIF (kind # Simple) OR (text # Frozen("OK"::bytes, 2)) THEN status := Corrupt
+    END
+  ELSIF (reply.kind # kind) & ((reply.kind # Null) OR (kind # Bulk)) THEN status := Corrupt
+  END;
+  IF status = Corrupt THEN INC(s.pending); status := Die(s, Corrupt) END
+RETURN status
+END Expect;
+END Redis.

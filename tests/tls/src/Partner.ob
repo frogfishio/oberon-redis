@@ -1,0 +1,90 @@
+MODULE Partner;
+(* A server behind `openssl s_server` on this computer. relay.sh joins the two. What is behind is this program started again: it hears
+   what it is told to expect, says what it is told to say, and writes to heard.txt whether that was all. *)
+IMPORT Certificates := TLS.Certificates, P := Process.Children, Process, TCP := Net.TCP, IP := Net.IP, IO, C := IO.Console, IO.Files, Text, Time, B := Bytes, M := Bytes.Managed;
+
+VAR openssl, scripts: STRING; relay: P.Child; heard: INTEGER; gone: BOOLEAN;   (* the client left without a word *)
+
+(* ---- Behind TLS ---- *)
+
+PROCEDURE Note(text: STRING);
+VAR r: Files.Report;
+BEGIN ASSERT(Files.Replace("heard.txt", Text.Encode(text), r) = IO.Ok)
+END Note;
+
+PROCEDURE Begin*; BEGIN Note("nothing") END Begin;
+
+(* The next bytes must be these. *)
+PROCEDURE Hear*(want: BYTES);
+VAR block, piece: ARRAY 16384 OF BYTE; code, n, at, all, room, i: INTEGER; part: B.Range;
+BEGIN
+  all := LEN(want);
+  WHILE ~gone & (at < all) DO
+    room := all - at; IF room > LEN(block) THEN room := LEN(block) END;
+    code := C.ReadSome(block, 0, room, n); gone := (code = IO.End) & (heard = 0); ASSERT((code = IO.Ok) OR gone); IF ~gone & (heard = 0) THEN Note("something") END; INC(heard, n);
+    part.start := at; part.count := n; ASSERT(M.CopyFrom(want, part, piece, 0)); FOR i := 0 TO n - 1 DO ASSERT(piece[i] = block[i]) END; INC(at, n)
+  END
+END Hear;
+
+PROCEDURE Say*(data: BYTES);
+VAR block: ARRAY 16384 OF BYTE; part, whole: B.Range; written: INTEGER;
+BEGIN
+  WHILE ~gone & (part.start < LEN(data)) DO
+    part.count := LEN(data) - part.start; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(M.CopyFrom(data, part, block, 0)); whole.count := part.count; ASSERT(C.WriteAllRange(1, block, whole, written) = IO.Ok); INC(part.start, part.count)
+  END
+END Say;
+
+(* Nothing may follow but the end. *)
+PROCEDURE End*;
+VAR block: ARRAY 1 OF BYTE; n: INTEGER;
+BEGIN IF ~gone THEN ASSERT(C.ReadSome(block, 0, 1, n) = IO.End); Note("all of it") END
+END End;
+
+(* ---- The test ---- *)
+
+PROCEDURE Sleep(ms: INTEGER);
+VAR clock: Time.Clock; start: Time.Instant; took: Time.Duration;
+BEGIN Time.Now(clock, start); REPEAT ASSERT(Time.Since(clock, start, took)) UNTIL Time.InMilliseconds(took) >= ms
+END Sleep;
+
+PROCEDURE FreePort(): INTEGER;
+VAR listener: TCP.Listener; address: IP.Address; end: IP.Endpoint; port: INTEGER;
+BEGIN
+  ASSERT(IP.Parse("127.0.0.1", address)); ASSERT(IP.MakeEndpoint(address, 0, end)); ASSERT(TCP.Listen(listener, end, 1) = IO.Ok);
+  ASSERT(TCP.Port(listener, port) = IO.Ok); ASSERT(TCP.CloseListener(listener) = IO.Ok)
+RETURN port
+END FreePort;
+
+PROCEDURE Start*(): INTEGER;
+VAR args: ARRAY 4 OF STRING; port: INTEGER; name: STRING;
+BEGIN
+  Begin; port := FreePort(); ASSERT(Process.ProgramName(name) = Process.Ok); args[0] := scripts + "/relay.sh"; args[1] := openssl; args[2] := Text.FromInt(port); args[3] := name;
+  ASSERT(P.Start(relay, "/bin/sh", args, 4) = P.Ok)
+RETURN port
+END Start;
+
+(* What the server heard, once it has ended: nothing, something or all of it. *)
+PROCEDURE Heard*(): STRING;
+VAR outcome: P.Outcome; data: BYTES; text: STRING; at: INTEGER; r: Files.Report;
+BEGIN
+  ASSERT(P.Wait(relay, 30000, outcome) = P.Ok); ASSERT(Files.ReadAll("heard.txt", 100, data, r) = IO.Ok); ASSERT(Text.Decode(data, text, at) = 0)
+RETURN text
+END Heard;
+
+(* Wait a little for a server that is only starting. FALSE after ten seconds of that. *)
+PROCEDURE Again*(VAR tries: INTEGER): BOOLEAN;
+BEGIN Sleep(50); INC(tries)
+RETURN tries < 200
+END Again;
+
+(* The arguments are the OpenSSL to use and the folder of relay.sh. roots gets the certificate, which is for 127.0.0.1. *)
+PROCEDURE Prepare*(VAR roots: Certificates.List);
+VAR args: ARRAY 3 OF STRING; child: P.Child; outcome: P.Outcome; at: INTEGER;
+BEGIN
+  ASSERT((Process.Argument(0, openssl) = Process.Ok) & (Process.Argument(1, scripts) = Process.Ok)); args[0] := "-c";
+  args[1] := "exec \"$0\" req -x509 -newkey ed25519 -nodes -keyout key.pem -out cert.pem -days 30 -subj /CN=Partner -addext subjectAltName=IP:127.0.0.1 -addext keyUsage=critical,digitalSignature,keyCertSign >said.txt 2>&1"; args[2] := openssl;
+  ASSERT(P.Start(child, "/bin/sh", args, 3) = P.Ok); ASSERT(P.Wait(child, 60000, outcome) = P.Ok); ASSERT(P.Succeeded(outcome));
+  ASSERT(Certificates.LoadFile("cert.pem", roots, at) = Certificates.Ok)
+END Prepare;
+END Partner.

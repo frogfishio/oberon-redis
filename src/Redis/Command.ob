@@ -1,0 +1,240 @@
+MODULE Redis;
+IMPORT Crypto, RESP := Redis.RESP, B := Bytes, M := Bytes.Managed, Text;
+
+CONST Trace = 4; Shown = 4 * MaxMessage; Slots = 4096; Crowd = 16;   (* LIMITS.md#repeated-passwords *)
+
+(* Building commands. data holds the arguments as RESP, without the count. *)
+
+PROCEDURE Frozen(src: ARRAY OF BYTE; used: INTEGER): BYTES;
+VAR value: BYTES;
+BEGIN ASSERT(M.Freeze(src, used, value) = M.Ok)
+RETURN value
+END Frozen;
+
+(** Add an argument that holds any bytes. *)
+PROCEDURE AddBytes*(VAR cmd: Command; value: BYTES);
+VAR head, tail: ARRAY 32 OF BYTE; n, m: INTEGER;   (* LIMITS.md#short-pieces *)
+BEGIN
+  IF (cmd.count >= RESP.MaxArguments) OR (RESP.BeginArgument(head, n, LEN(value)) # RESP.Ok) THEN
+    cmd.over := TRUE
+  ELSE
+    ASSERT(RESP.EndArgument(tail, m) = RESP.Ok);
+    cmd.data := cmd.data + (Frozen(head, n) + (value + Frozen(tail, m))); INC(cmd.count)
+  END
+END AddBytes;
+
+(** Add one argument. Spaces and quotes in it are data. An argument over the
+    limits is not lost in silence: Call and Queue then give TooLarge. *)
+PROCEDURE Add*(VAR cmd: Command; value: STRING);
+BEGIN AddBytes(cmd, Text.Encode(value))
+END Add;
+
+(** Add a number as an argument. *)
+PROCEDURE AddInt*(VAR cmd: Command; value: INTEGER);
+BEGIN Add(cmd, Text.FromInt(value))
+END AddInt;
+
+(** Begin a command, and forget what cmd held. name is one word, such as HSET. A
+    second word, as in CONFIG GET, is an argument. *)
+PROCEDURE Start*(VAR cmd: Command; name: STRING);
+VAR blank: Command;
+BEGIN cmd := blank; cmd.name := Text.UpperASCII(name); Add(cmd, name)
+END Start;
+
+(* The argument at offset at, in capitals, if it could be a keyword. *)
+PROCEDURE Word(data: BYTES; VAR at: INTEGER): STRING;
+VAR s: STRING; n, bad: INTEGER;
+BEGIN
+  INC(at); n := NumberAt(data, at);
+  IF n <= 32 THEN   (* LIMITS.md#words-of-commands *)
+    IF Text.Decode(Slice(data, at, n), s, bad) = 0 THEN s := Text.UpperASCII(s) END
+  END;
+  INC(at, n + 2)
+RETURN s
+END Word;
+
+(* Whether an option called one or two comes before the word stop. The first skip
+   arguments are the command itself, and names the caller chose. *)
+PROCEDURE HasOption(cmd: Command; skip: INTEGER; one, two, stop: STRING): BOOLEAN;
+VAR i, at: INTEGER; word: STRING;
+BEGIN
+  WHILE (i < cmd.count) & (word # one) & (word # two) & (word # stop) DO
+    word := Word(cmd.data, at); INC(i);
+    IF i <= skip THEN word := "" END
+  END
+RETURN (word = one) OR (word = two)
+END HasOption;
+
+(* Whether BLOCK comes before STREAMS. The options stand in any order, and after GROUP there are two
+   names that the caller chose. *)
+PROCEDURE Blocks(cmd: Command): BOOLEAN;
+VAR i, at, free: INTEGER; word: STRING;
+BEGIN
+  WHILE (i < cmd.count) & (word # "BLOCK") & (word # "STREAMS") DO
+    word := Word(cmd.data, at); INC(i);
+    IF free > 0 THEN DEC(free); word := "" ELSIF word = "GROUP" THEN free := 2 END
+  END
+RETURN word = "BLOCK"
+END Blocks;
+
+(* Commands that wait on purpose, answer more than once or not at all, or change
+   the protocol. Any of them would put later answers with the wrong command. *)
+PROCEDURE Refused(cmd: Command): BOOLEAN;
+VAR n: STRING; at: INTEGER; refused: BOOLEAN;
+BEGIN
+  n := cmd.name;
+  refused := (n = "SUBSCRIBE") OR (n = "PSUBSCRIBE") OR (n = "SSUBSCRIBE")
+          OR (n = "UNSUBSCRIBE") OR (n = "PUNSUBSCRIBE") OR (n = "SUNSUBSCRIBE")
+          OR (n = "MONITOR") OR (n = "SYNC") OR (n = "PSYNC") OR (n = "REPLCONF")
+          OR (n = "HELLO") OR (n = "QUIT")
+          OR (n = "BLPOP") OR (n = "BRPOP") OR (n = "BRPOPLPUSH") OR (n = "BLMOVE") OR (n = "BLMPOP")
+          OR (n = "BZPOPMIN") OR (n = "BZPOPMAX") OR (n = "BZMPOP") OR (n = "WAIT") OR (n = "WAITAOF");
+  IF (n = "XREAD") OR (n = "XREADGROUP") THEN refused := Blocks(cmd)
+  ELSIF (n = "CLIENT") & (cmd.count > 1) THEN
+    n := Word(cmd.data, at); refused := Word(cmd.data, at) = "REPLY"
+  END
+RETURN refused
+END Refused;
+
+(* The settings that are a password. *)
+PROCEDURE IsPassword(word: STRING): BOOLEAN;
+RETURN (word = "REQUIREPASS") OR (word = "MASTERAUTH") OR (word = "PRIMARYAUTH")
+    OR (word = "TLS-KEY-FILE-PASS") OR (word = "TLS-CLIENT-KEY-FILE-PASS")
+END IsPassword;
+
+(* CONFIG SET takes pairs, and any of the names may be that of a password. *)
+PROCEDURE SetsPassword(cmd: Command): BOOLEAN;
+VAR i, at: INTEGER; word: STRING; set, found: BOOLEAN;
+BEGIN
+  WHILE (i < cmd.count) & ~found DO
+    word := Word(cmd.data, at);
+    IF i = 1 THEN set := word = "SET"
+    ELSIF set & ~ODD(i) THEN found := IsPassword(word) END;
+    INC(i)
+  END
+RETURN found
+END SetsPassword;
+
+(* Commands whose arguments are known to hold a password. *)
+PROCEDURE Secret(cmd: Command): BOOLEAN;
+VAR secret: BOOLEAN; at: INTEGER; word: STRING;
+BEGIN
+  secret := cmd.name = "AUTH";
+  IF cmd.name = "CONFIG" THEN secret := SetsPassword(cmd)
+  ELSIF (cmd.name = "ACL") & (cmd.count > 1) THEN
+    word := Word(cmd.data, at); secret := Word(cmd.data, at) = "SETUSER"
+  ELSIF cmd.name = "MIGRATE" THEN
+    (* The host, port, key, database and timeout come before the options. *)
+    secret := HasOption(cmd, 6, "AUTH", "AUTH2", "KEYS")   (* LIMITS.md#words-of-commands *)
+  END
+RETURN secret
+END Secret;
+
+(* Whether list has this argument already. *)
+PROCEDURE Has(list: Command; value: BYTES): BOOLEAN;
+VAR i, at, n: INTEGER; found: BOOLEAN;
+BEGIN
+  WHILE (i < list.count) & ~found DO
+    INC(at); n := NumberAt(list.data, at); found := Crypto.EqualBytes(Slice(list.data, at, n), value); INC(at, n + 2); INC(i)
+  END
+RETURN found
+END Has;
+
+(* Keep one more. full: it is new, and there is no room for it. *)
+PROCEDURE Remember(value: BYTES; VAR list: Command; VAR full: BOOLEAN);
+BEGIN
+  IF (LEN(value) > 0) & ~Has(list, value) THEN IF list.count < MaxSecrets THEN AddBytes(list, value) ELSE full := TRUE END END
+END Remember;
+
+(* Whether an argument of ACL SETUSER after the name is certainly a rule without a password. *)
+PROCEDURE IsRule(sign: INTEGER; word: STRING): BOOLEAN;
+RETURN (sign = 43) OR (sign = 45) OR (sign = 126) OR (sign = 37) OR (sign = 38) OR (sign = 40) OR (word = ")")   (* + - ~ % & ( *)
+    OR (word = "ON") OR (word = "OFF") OR (word = "NOPASS") OR (word = "RESETPASS") OR (word = "RESET") OR (word = "CLEARSELECTORS")
+    OR (word = "ALLKEYS") OR (word = "RESETKEYS") OR (word = "ALLCHANNELS") OR (word = "RESETCHANNELS")
+    OR (word = "ALLCOMMANDS") OR (word = "NOCOMMANDS") OR (word = "SANITIZE-PAYLOAD") OR (word = "SKIP-SANITIZE-PAYLOAD")
+END IsRule;
+
+(* Add the passwords in cmd to list: the last argument of AUTH, the values of such settings, the rules of
+   ACL SETUSER that begin with > < # or !, or are no known rule, because one of these signs may have been
+   forgotten, and what follows AUTH and AUTH2 of MIGRATE. *)
+PROCEDURE KeepSecrets(cmd: Command; VAR list: Command; VAR full: BOOLEAN);
+VAR i, at, n, start, next: INTEGER; word: STRING;
+BEGIN
+  IF Secret(cmd) THEN
+    next := -1; IF (cmd.name = "AUTH") & (cmd.count > 1) THEN next := cmd.count - 1 END;
+    WHILE i < cmd.count DO
+      start := at + 1; n := NumberAt(cmd.data, start); word := Word(cmd.data, at);
+      IF i = next THEN Remember(Slice(cmd.data, start, n), list, full)
+      ELSIF cmd.name = "ACL" THEN
+        IF (i > 2) & (n > 0) THEN   (* LIMITS.md#words-of-commands *)
+          IF (cmd.data[start] = 62) OR (cmd.data[start] = 60) OR (cmd.data[start] = 35) OR (cmd.data[start] = 33) THEN   (* > < # ! *)
+            Remember(Slice(cmd.data, start + 1, n - 1), list, full)
+          ELSIF ~IsRule(cmd.data[start], word) THEN Remember(Slice(cmd.data, start, n), list, full)
+          END
+        END
+      ELSIF cmd.name = "CONFIG" THEN IF ~ODD(i) & IsPassword(word) THEN next := i + 1 END
+      ELSIF (cmd.name = "MIGRATE") & (i >= 6) THEN   (* LIMITS.md#words-of-commands *)
+        IF word = "AUTH" THEN next := i + 1 ELSIF word = "AUTH2" THEN next := i + 2 END
+      END;
+      INC(i)
+    END
+  END
+END KeepSecrets;
+
+(* Whether words repeat Trace bytes in a row of one of the secrets, or a shorter one whole. Only as much of the
+   words is looked at as Readable can show. All runs of Trace bytes in them go into a table first, so that each secret
+   is passed over once. Words that fill one slot of it with Crowd different runs are made for that, and count as well. *)
+PROCEDURE Repeats(words: BYTES; secrets: Command): BOOLEAN;
+VAR i, k, at, n, run, used, size, links, same: INTEGER; found: BOOLEAN; part: B.Range;
+    shown: ARRAY Shown OF BYTE; runs, next: ARRAY Shown OF INTEGER; first: ARRAY Slots OF INTEGER;   (* first and next are 1 more than a place in runs *)
+
+  PROCEDURE Slot(run: INTEGER): INTEGER;
+  RETURN run * 1103515245 DIV 100000000H MOD Slots   (* any large odd number spreads them *)
+  END Slot;
+
+  (* links: how many others share the slot, if run is not there. *)
+  PROCEDURE Known(run: INTEGER; VAR links: INTEGER): BOOLEAN;
+  VAR place: INTEGER;
+  BEGIN
+    links := 0; place := first[Slot(run)];
+    WHILE (place > 0) & (runs[place - 1] # run) DO place := next[place - 1]; INC(links) END
+  RETURN place > 0
+  END Known;
+
+BEGIN
+  IF secrets.count > 0 THEN
+    size := LEN(words); IF size > Shown THEN size := Shown END; part.count := size; ASSERT(M.CopyFrom(words, part, shown, 0));
+    WHILE (k < size) & ~found DO
+      run := run MOD 1000000H * 256 + shown[k]; INC(k);
+      IF (k >= Trace) & ~Known(run, links) THEN
+        found := links = Crowd; runs[used] := run; next[used] := first[Slot(run)]; INC(used); first[Slot(run)] := used
+      END
+    END
+  END;
+  WHILE (i < secrets.count) & ~found DO
+    INC(at); n := NumberAt(secrets.data, at); k := 0;
+    IF n < Trace THEN
+      WHILE (k <= size - n) & ~found DO
+        same := 0; WHILE (same < n) & (shown[k + same] = secrets.data[at + same]) DO INC(same) END;
+        found := same = n; INC(k)
+      END
+    ELSE
+      WHILE (k < n) & ~found DO run := run MOD 1000000H * 256 + secrets.data[at + k]; INC(k); found := (k >= Trace) & Known(run, links) END
+    END;
+    INC(at, n + 2); INC(i)
+  END
+RETURN found
+END Repeats;
+
+PROCEDURE CheckCommand(cmd: Command; private: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF cmd.over THEN status := TooLarge
+  ELSIF (LEN(cmd.name) = 0) OR Text.Contains(cmd.name, " ") THEN status := Syntax
+  ELSIF Refused(cmd) THEN status := Unsupported
+  ELSIF ~private & Secret(cmd) THEN status := PlainText
+  ELSE status := Ok
+  END
+RETURN status
+END CheckCommand;
+END Redis.

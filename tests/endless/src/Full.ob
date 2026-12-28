@@ -1,0 +1,121 @@
+MODULE Full;
+(* Commands and answers that the system between client and server does not take whole. The server at port 2 of the stand-in holds
+   65536 bytes and reads only what its script says. *)
+IMPORT Meanwhile, Redis, TCP := Net.TCP, IO, IO.Console, Text, Time;
+
+CONST Size = 200000; Small = 23; Front = 23; Behind = 2;   (* the bytes of ECHO with a number, and around Size bytes *)
+
+VAR db: Redis.Client; o: Redis.Options; data: BYTES; clock: Time.Clock; start: Time.Instant;
+
+(* The options are those of a client that nothing but timeoutMillis ends. *)
+PROCEDURE Open(timeout: INTEGER);
+BEGIN Redis.Defaults(o); o.timeoutMillis := timeout; ASSERT(Redis.ConnectWith(db, "127.0.0.1", 2, o) = Redis.Ok)
+END Open;
+
+(* The end of a call, printed if it is another one. None of these commands may have run without an answer. *)
+PROCEDURE Ends(status, want: INTEGER): BOOLEAN;
+VAR same: BOOLEAN;
+BEGIN
+  same := (status = want) & (Redis.Uncertain(db) = 0);
+  IF ~same THEN ASSERT(Console.PrintLine("The call ended with: " + Redis.Describe(status)) = IO.Ok); ASSERT(Console.PrintLine("Expected: " + Redis.Describe(want)) = IO.Ok) END
+RETURN same
+END Ends;
+
+(* So many milliseconds went by on the clock of the test, and at most 100 more for all its looks at the connection. *)
+PROCEDURE Lasted(millis: INTEGER): BOOLEAN;
+VAR took: Time.Duration; same: BOOLEAN;
+BEGIN
+  ASSERT(Time.Since(clock, start, took)); same := (Time.InMilliseconds(took) >= millis) & (Time.InMilliseconds(took) <= millis + 100);
+  IF ~same THEN ASSERT(Console.PrintLine("It took " + (Text.FromInt(Time.InMilliseconds(took)) + (" ms, expected were " + Text.FromInt(millis)))) = IO.Ok) END
+RETURN same
+END Lasted;
+
+(* Two commands: a small one, and one that never leaves whole unless the server reads it. *)
+PROCEDURE Queue;
+VAR cmd: Redis.Command;
+BEGIN
+  Redis.Start(cmd, "ECHO"); Redis.AddInt(cmd, 100); ASSERT(Redis.Queue(db, cmd) = Redis.Ok);
+  Redis.Start(cmd, "ECHO"); Redis.AddBytes(cmd, data); ASSERT(Redis.Queue(db, cmd) = Redis.Ok)
+END Queue;
+
+PROCEDURE Raw(text: STRING): BYTES;
+RETURN Text.Encode(text)
+END Raw;
+
+(* The server takes the first of two commands whole, and the second never leaves whole. Then it hangs up. Only the first may have run. *)
+PROCEDURE Counted;
+VAR reply: Redis.Reply;
+BEGIN
+  TCP.Script; TCP.Hear(Small); TCP.Hang; Open(2000); Queue;
+  ASSERT(Redis.Receive(db, reply) # Redis.Ok); ASSERT(Redis.Uncertain(db) = 1); (* only what left whole *) Redis.Close(db)
+END Counted;
+
+(* A server that reads nothing. What the system took at the start counts once. After 3 seconds the server hangs up, so that a
+   client that forgets that nothing moves ends with Lost. *)
+PROCEDURE Silent;
+BEGIN
+  TCP.Script; TCP.Pause(3000); TCP.Hang; Open(300);
+  ASSERT(Ends(Redis.SetBytes(db, "k", data), Redis.Timeout)); ASSERT(TCP.Heard() = 0); Redis.Close(db)
+END Silent;
+
+(* The first of three commands is answered. The second never leaves whole, so it and the third did not run. *)
+PROCEDURE Partly;
+VAR reply: Redis.Reply; cmd: Redis.Command; n: INTEGER;
+BEGIN
+  TCP.Script; TCP.Hear(Small); TCP.Say(Raw(":0\r\n")); TCP.Pause(20); TCP.Hang; Open(2000); Queue; Redis.Start(cmd, "PING"); ASSERT(Redis.Queue(db, cmd) = Redis.Ok);
+  ASSERT(Ends(Redis.Receive(db, reply), Redis.Ok)); (* the answer before it hung up *) ASSERT((Redis.AsInt(reply, n) = Redis.Ok) & (n = 0));
+  ASSERT(Ends(Redis.Receive(db, reply), Redis.Lost)); (* the server hung up *) ASSERT(TCP.Heard() = Small); Redis.Close(db)
+END Partly;
+
+(* The same, but the server hangs up at once, so the client finds that it cannot write any more before it has read the answer. *)
+PROCEDURE Sudden;
+VAR reply: Redis.Reply; n: INTEGER;
+BEGIN
+  TCP.Script; TCP.Hear(Small); TCP.Say(Raw(":0\r\n")); TCP.Hang; Open(2000); Queue;
+  ASSERT(Ends(Redis.Receive(db, reply), Redis.Ok)); (* the answer is still there *) ASSERT((Redis.AsInt(reply, n) = Redis.Ok) & (n = 0));
+  ASSERT(Ends(Redis.Receive(db, reply), Redis.Lost)); (* and nothing after it *) ASSERT(TCP.Heard() = Small); Redis.Close(db)
+END Sudden;
+
+(* The same, but the server only says that no more comes, and reads nothing. *)
+PROCEDURE Deaf;
+VAR reply: Redis.Reply; n: INTEGER;
+BEGIN
+  TCP.Script; TCP.Hear(Small); TCP.Say(Raw(":0\r\n")); TCP.End; Open(2000); Queue;
+  ASSERT(Ends(Redis.Receive(db, reply), Redis.Ok)); (* the answer before the end *) ASSERT((Redis.AsInt(reply, n) = Redis.Ok) & (n = 0));
+  ASSERT(Ends(Redis.Receive(db, reply), Redis.Lost)); (* the server only stopped *) ASSERT(TCP.Heard() = Small); Redis.Close(db)
+END Deaf;
+
+(* The server answers the first command while the second is still on its way, and takes the rest only after the client has read
+   that. The answer is too large for the system between. *)
+PROCEDURE Together;
+VAR reply: Redis.Reply; long, text: STRING; got: BYTES; i, n: INTEGER;
+BEGIN
+  ASSERT(Text.Repeat("0123456789", Size DIV 10, long));
+  TCP.Script; TCP.Hear(Small); TCP.Say(Raw(("$" + Text.FromInt(Size) + "\r\n") + (long + "\r\n"))); TCP.Hear(Front + Size + Behind); TCP.Say(Raw(":1\r\n"));
+  Open(2000); Queue;
+  ASSERT(Ends(Redis.Receive(db, reply), Redis.Ok)); (* both directions *) ASSERT((Redis.AsText(reply, text) = Redis.Ok) & (text = long));
+  ASSERT(Ends(Redis.Receive(db, reply), Redis.Ok)); (* the rest after it *) ASSERT((Redis.AsInt(reply, n) = Redis.Ok) & (n = 1));
+  got := TCP.Got(); ASSERT((TCP.Heard() = LEN(got)) & (LEN(got) = Small + Front + Size + Behind)); FOR i := 0 TO Size - 1 DO ASSERT(got[Small + Front + i] = data[i]) END;
+  Redis.Close(db)
+END Together;
+
+(* A server that takes ten pieces of 11000 bytes, each with a pause of 300 ms, and then the rest at once. When the pauses end, the
+   client still has more than the system takes. It is slow, but it moves, so timeoutMillis is not the end. *)
+PROCEDURE Slow;
+CONST Step = 11000; Around = 31;   (* the bytes of SET around the value *)
+VAR i: INTEGER;
+BEGIN
+  TCP.Script; FOR i := 1 TO 10 DO TCP.Hear(Step); TCP.Pause(300) END; TCP.Hear(Size + Around - 10 * Step); TCP.Say(Raw("+OK\r\n"));
+  Open(2000); Time.Now(clock, start); ASSERT(Ends(Redis.SetBytes(db, "k", data), Redis.Ok)); (* slowly *) ASSERT(Lasted(3000)); ASSERT(TCP.Heard() = Size + Around); Redis.Close(db)
+END Slow;
+
+PROCEDURE Run*;
+VAR block: ARRAY 1000 OF BYTE; i, j, x: INTEGER;
+BEGIN
+  x := 1;
+  FOR i := 1 TO Size DIV LEN(block) DO
+    FOR j := 0 TO LEN(block) - 1 DO x := (x * 1103515245 + 12345) MOD 2147483648; block[j] := x DIV 65536 MOD 256 END; data := data + BYTES(block)
+  END;
+  Counted; Meanwhile.Run; Silent; Together; Partly; Sudden; Deaf; Slow; Time.Take(FALSE)
+END Run;
+END Full.

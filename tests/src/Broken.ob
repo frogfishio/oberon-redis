@@ -1,0 +1,156 @@
+MODULE Broken;
+(* Connections that fail: when, with which status, and what may have run. *)
+IMPORT Redis, Peer, Wire, TCP := Net.TCP, IO, IO.Console, Text, Time;
+
+CONST Get = "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"; List = "*3\r\n$2\r\nab\r\n:51\r\n+x\r\n";
+
+VAR db: Redis.Client; short: Redis.Options;
+
+PROCEDURE Lost(status, uncertain: INTEGER);
+VAR value: STRING;
+BEGIN
+  value := "old";
+  ASSERT(Peer.Is(Redis.Get(db, "k", value), status)); ASSERT(value = "old"); ASSERT(Redis.Uncertain(db) = uncertain);
+  ASSERT(Redis.Pending(db) = 0);
+  ASSERT(Peer.Is(Redis.Get(db, "k", value), Redis.Lost)); ASSERT(Redis.Uncertain(db) = 0)
+END Lost;
+
+(* What the server did while nobody used the connection. How soon that has arrived, nobody can say: the call fails either way, but only if
+   it has is it certain that nothing ran. So there are more tries, with ever longer waits between, until one of them sees it in time. The
+   first ones do, and the longest wait of 8 seconds only ends a test that would never end. tests/endless checks the rest without a clock. *)
+PROCEDURE Noticed(answer: STRING; want: INTEGER): BOOLEAN;
+VAR value: STRING; wait, tries: INTEGER; seen: BOOLEAN;
+BEGIN
+  wait := 1;
+  WHILE ~seen & (wait <= 8192) DO
+    Peer.Open(db); IF LEN(answer) > 0 THEN Peer.Say(answer) ELSE Peer.Hang END; Peer.Go; Peer.Settle; Wire.Sleep(wait); wait := 2 * wait;
+    ASSERT(Peer.Is(Redis.Get(db, "k", value), want)); ASSERT(Redis.Uncertain(db) <= 1); seen := Redis.Uncertain(db) = 0; Redis.Close(db); INC(tries)
+  END;
+  ASSERT(Console.PrintLine("Broken.Noticed: tries " + Text.FromInt(tries)) = IO.Ok)   (* usually one or two *)
+RETURN seen
+END Noticed;
+
+PROCEDURE Idle;
+VAR value: STRING;
+BEGIN
+  ASSERT(Noticed("", Redis.Lost)); (* the end of a real connection *)
+  ASSERT(Noticed("+OK\r\n", Redis.Corrupt));
+  (* The same variable can connect again, without Close. *)
+  Peer.Open(db); Peer.Hang; Peer.Go; ASSERT(Peer.Is(Redis.Get(db, "k", value), Redis.Lost));
+  Peer.Open(db); Peer.Answer(LEN(Get), "$1\r\na\r\n"); ASSERT(Peer.Is(Redis.Get(db, "k", value), Redis.Ok)); ASSERT(Peer.Heard() = Get); Redis.Close(db)
+END Idle;
+
+(* The command was sent, and then the connection ended after cut bytes of the
+   answer. The same answer, only delayed there, is read whole. *)
+PROCEDURE CutAt(cut: INTEGER);
+VAR cmd: Redis.Command; reply: Redis.Reply; first, second, text: STRING; i, n: INTEGER;
+BEGIN
+  Peer.Scene("Broken.CutAt, " + Text.FromInt(cut));
+  FOR i := 0 TO LEN(List) - 1 DO
+    IF i < cut THEN first := first + STR(List[i]) ELSE second := second + STR(List[i]) END
+  END;
+  Peer.Open(db); Peer.Hear(LEN(Get)); Peer.Say(first); Peer.Hang; Peer.Go;
+  Lost(Redis.Lost, 1); ASSERT(Peer.Heard() = Get);
+  ASSERT(Redis.Message(db) = "");
+  Peer.Open(db); Peer.Hear(LEN(Get)); Peer.Say(first); Peer.Pause(3); Peer.Say(second); Peer.Go;
+  Redis.Start(cmd, "GET"); Redis.Add(cmd, "k"); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.Ok));
+  ASSERT(Redis.Count(reply) = 3);
+  ASSERT((Redis.TextAt(reply, 0, text) = Redis.Ok) & (text = "ab"));
+  ASSERT((Redis.IntAt(reply, 1, n) = Redis.Ok) & (n = 51));
+  ASSERT((Redis.TextAt(reply, 2, text) = Redis.Ok) & (text = "x"));
+  ASSERT(Peer.Heard() = Get); Redis.Close(db)
+END CutAt;
+
+PROCEDURE Malformed(answer: STRING);
+BEGIN
+  Peer.Scene("Broken.Malformed, " + answer);
+  Peer.Open(db); Peer.Answer(LEN(Get), answer); Lost(Redis.Corrupt, 1); ASSERT(Peer.Heard() = Get);
+  Redis.Close(db)
+END Malformed;
+
+(* The call ends at its deadline, not before and not much after. *)
+PROCEDURE Late(uncertain: INTEGER);
+VAR clock: Time.Clock; start: Time.Instant; took: Time.Duration;
+BEGIN
+  Time.Now(clock, start); Lost(Redis.Timeout, uncertain); ASSERT(Time.Since(clock, start, took));
+  ASSERT(Time.InMilliseconds(took) >= short.timeoutMillis);
+  ASSERT(Time.InMilliseconds(took) < short.timeoutMillis + 2000); Redis.Close(db)
+END Late;
+
+(* After a call that began at start: between these milliseconds. *)
+PROCEDURE Took(start: Time.Instant; least, limit: INTEGER);
+VAR clock: Time.Clock; took: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, took)); ASSERT(Time.InMilliseconds(took) >= least); ASSERT(Time.InMilliseconds(took) < limit)
+END Took;
+
+PROCEDURE Timeouts;
+VAR i: INTEGER;
+BEGIN
+  Peer.OpenWith(db, short); Late(1);
+  (* One byte every 50 ms, for 2.5 seconds, does not move the deadline. A stall of a busy computer must not end it earlier. *)
+  short.timeoutMillis := 500; Peer.OpenWith(db, short); Peer.Hear(LEN(Get)); Peer.Say("$200\r\n");
+  FOR i := 1 TO 50 DO Peer.Say("x"); Peer.Pause(50) END;
+  Peer.Go; Late(1); ASSERT(Peer.Heard() = Get); short.timeoutMillis := 150
+END Timeouts;
+
+(* What takes several times as long as timeoutMillis, but keeps moving. The periods are long, because a stall on a busy
+   computer looks like a slow line. *)
+PROCEDURE Slow*;
+VAR o: Redis.Options; piece, long, value, large: STRING; clock: Time.Clock; start: Time.Instant; i, step, rest: INTEGER;
+
+  (* 60000 bytes in 3 seconds. *)
+  PROCEDURE Steady;
+  BEGIN
+    Peer.OpenWith(db, o); Peer.Hear(LEN(Get)); Peer.Say("$60000\r\n"); FOR i := 1 TO 60 DO Peer.Say(piece); Peer.Pause(50) END; Peer.Say("\r\n"); Peer.Go;
+    Time.Now(clock, start)
+  END Steady;
+BEGIN
+  Peer.Scene("Broken.Slow"); Redis.Defaults(o); ASSERT((o.leastRate = 1024) & (o.longestMillis = Redis.Unlimited)); o.timeoutMillis := 1000; ASSERT(Text.Repeat("0123456789", 100, piece)); ASSERT(Text.Repeat(piece, 60, long));
+  Steady; ASSERT(Peer.Is(Redis.Get(db, "k", value), Redis.Ok)); ASSERT(value = long); Took(start, 2900, 60000); Redis.Close(db);
+  (* The way out. The value is larger than what systems hold, and only its first part is taken slowly: what waits in the system
+     moves nothing that the client could count. *)
+  IF Wire.Slowly("Broken.Slow, slow reader", step, rest) THEN
+    ASSERT(Text.Repeat("0123456789", (10 * step + rest) DIV 10, large));
+    Peer.Scene("Broken.Slow, slow reader"); o.timeoutMillis := 2000; Peer.OpenWith(db, o); FOR i := 1 TO 10 DO Peer.Hear(step); Peer.Pause(300) END; Peer.Hear(rest + 25 + LEN(Text.FromInt(LEN(large)))); Peer.Say("+OK\r\n"); Peer.Go;
+    Time.Now(clock, start); ASSERT(Peer.Is(Redis.Set(db, "k", large), Redis.Ok)); Took(start, 2900, 60000); Redis.Close(db); o.timeoutMillis := 1000;
+  END;
+  (* What moved before does not count again: a quick start, and then a byte now and then for 4 seconds. *)
+  Peer.Scene("Broken.Slow, old bytes"); Peer.OpenWith(db, o); Peer.Hear(LEN(Get)); Peer.Say("$60000\r\n"); Peer.Say(piece + piece); FOR i := 1 TO 80 DO Peer.Say("x"); Peer.Pause(50) END; Peer.Hang; Peer.Go;
+  Time.Now(clock, start); ASSERT(Peer.Is(Redis.Get(db, "k", value), Redis.Timeout)); Took(start, 1990, 5000); Redis.Close(db); Peer.Settle;
+  (* The end that nothing moves. *)
+  Peer.Scene("Broken.Slow, longestMillis"); o.longestMillis := 2000; Steady; ASSERT(Peer.Is(Redis.Get(db, "k", value), Redis.Timeout)); Took(start, 1990, 5000); Redis.Close(db); Peer.Settle; o.password := "p";
+  o.timeoutMillis := 60000; o.longestMillis := 300; Peer.Accept; Peer.HearAll; Peer.Go; Time.Now(clock, start); ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.Timeout)); Took(start, 290, 5000); Peer.Settle;
+  (* Connecting and logging in have one time together, however much moves. *)
+  Peer.Scene("Broken.Slow, login"); o.timeoutMillis := 3000; o.longestMillis := Redis.Unlimited; o.database := 1;
+  Peer.Accept; Peer.Pause(2500); Peer.Say("+OK\r\n"); Peer.Go; Time.Now(clock, start); ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.Timeout)); Took(start, 2990, 5400); Peer.Settle; o.timeoutMillis := 2000;
+  Peer.Accept; Peer.Hear(1); Peer.Say("$200000\r\n"); FOR i := 1 TO 100 DO Peer.Say(piece); Peer.Pause(50) END; Peer.Go;
+  Time.Now(clock, start); ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.Timeout)); Took(start, 1990, 5000); Peer.Settle
+END Slow;
+
+(* Close with unread input, which resets the connection. *)
+PROCEDURE Reset;
+BEGIN
+  Peer.Open(db); Peer.Hear(1); Peer.Hang; Peer.Go; Lost(Redis.Lost, 1); Redis.Close(db)
+END Reset;
+
+PROCEDURE Unreachable;
+VAR listener: TCP.Listener; port: INTEGER; login: Redis.Options;
+BEGIN
+  Wire.Listen(listener, port); ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  ASSERT(Peer.Is(Redis.Connect(db, "127.0.0.1", port), Redis.CannotOpen)); ASSERT(Peer.Is(Redis.Set(db, "k", "v"), Redis.Closed));
+  (* The deadline covers the login as well. *)
+  login := short; login.password := "p"; Peer.Accept; Peer.Go;
+  ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, login), Redis.Timeout));
+  ASSERT(Peer.Is(Redis.Set(db, "k", "v"), Redis.Closed))
+END Unreachable;
+
+PROCEDURE Run*;
+VAR cut: INTEGER;
+BEGIN
+  Redis.Defaults(short); short.timeoutMillis := 150;
+  FOR cut := 0 TO LEN(List) - 1 DO CutAt(cut) END;
+  Malformed("hello\r\n"); Malformed("$-5\r\n"); Malformed(":1x\r\n"); Malformed("$3\r\nabcd\r\n");
+  Malformed("*2\r\n:1\r\n?"); Malformed("_\r\n");
+  Peer.Scene("Broken.Idle"); Idle; Peer.Scene("Broken.Timeouts"); Timeouts; Peer.Scene("Broken.Reset"); Reset; Peer.Scene("Broken.Unreachable"); Unreachable
+END Run;
+END Broken.

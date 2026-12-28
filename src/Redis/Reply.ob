@@ -1,0 +1,226 @@
+MODULE Redis;
+IMPORT RESP := Redis.RESP, B := Bytes, M := Bytes.Managed, Text;
+
+(* Replies as values. data is one whole reply as it came, already checked by the
+   reader, so the code here does not check it again. An array reply also keeps
+   where each of its elements starts, four bytes each. *)
+
+CONST
+  Block = 4096;   (* LIMITS.md#pieces *)
+
+PROCEDURE Slice(data: BYTES; start, count: INTEGER): BYTES;
+VAR result: BYTES; block: ARRAY Block OF BYTE; part: B.Range; end: INTEGER;
+BEGIN
+  IF (start = 0) & (count = LEN(data)) THEN result := data
+  ELSE
+    part.start := start; end := start + count;
+    WHILE part.start < end DO
+      part.count := end - part.start; IF part.count > Block THEN part.count := Block END;
+      ASSERT(M.CopyFrom(data, part, block, 0));
+      result := result + Frozen(block, part.count); INC(part.start, part.count)
+    END
+  END
+RETURN result
+END Slice;
+
+(* A server's words, safe to print: at most MaxMessage characters, with a question
+   mark for control characters, and for all but ASCII if it is not UTF-8. *)
+PROCEDURE Readable(data: BYTES): STRING;
+VAR raw, s: STRING; buf: ARRAY MaxMessage + 1 OF CHAR; i, n, at, c: INTEGER; text: BOOLEAN;
+BEGIN
+  text := Text.Decode(data, raw, at) = 0;
+  IF text THEN n := LEN(raw) ELSE n := LEN(data) END;
+  IF n > MaxMessage THEN n := MaxMessage END;
+  FOR i := 0 TO n - 1 DO
+    IF text THEN c := ORD(raw[i]) ELSE c := data[i] END;
+    IF (c < 32) OR (c = 127) OR (c > 127) & (~text OR (c < 160)) THEN c := 63 END;
+    buf[i] := CHR(c)
+  END;
+  buf[n] := 0X; s := STR(buf)
+RETURN s
+END Readable;
+
+(* The first word of an error says what kind it is. *)
+PROCEDURE Classify(data: BYTES): INTEGER;
+VAR code: STRING; status, n: INTEGER;
+BEGIN
+  WHILE (n < LEN(data)) & (n < 16) & (data[n] # 32) DO INC(n) END;   (* LIMITS.md#words-of-commands *)
+  code := Readable(Slice(data, 0, n));
+  IF code = "WRONGTYPE" THEN status := WrongType
+  ELSIF (code = "NOAUTH") OR (code = "WRONGPASS") OR (code = "NOPERM") THEN status := Denied
+  ELSE status := ServerError
+  END
+RETURN status
+END Classify;
+(* The number at at, which moves past the line end. It is known to fit. *)
+PROCEDURE NumberAt(data: BYTES; VAR at: INTEGER): INTEGER;
+VAR n: INTEGER; negative: BOOLEAN;
+BEGIN
+  negative := data[at] = 45;
+  IF negative OR (data[at] = 43) THEN INC(at) END;
+  WHILE data[at] # 13 DO n := n * 10 - (data[at] - 48); INC(at) END;
+  INC(at, 2);
+  IF ~negative THEN n := -n END
+RETURN n
+END NumberAt;
+
+PROCEDURE SkipLine(data: BYTES; VAR at: INTEGER);
+BEGIN
+  WHILE data[at] # 13 DO INC(at) END;
+  INC(at, 2)
+END SkipLine;
+
+(* Move at past one element and everything in it. *)
+PROCEDURE Skip(data: BYTES; VAR at: INTEGER);
+VAR type, n, left: INTEGER;
+BEGIN
+  left := 1;
+  WHILE left > 0 DO
+    type := data[at]; INC(at); DEC(left);
+    IF type = 36 THEN n := NumberAt(data, at); IF n >= 0 THEN INC(at, n + 2) END
+    ELSIF type = 42 THEN n := NumberAt(data, at); IF n > 0 THEN INC(left, n) END
+    ELSE SkipLine(data, at)
+    END
+  END
+END Skip;
+
+PROCEDURE Starts(data: BYTES; first, count: INTEGER): BYTES;
+VAR result: BYTES; block: ARRAY Block OF BYTE; i, j, at, used, rest: INTEGER;
+BEGIN
+  at := first;
+  FOR i := 1 TO count DO
+    rest := at;
+    FOR j := 3 TO 0 BY -1 DO block[used + j] := rest MOD 256; rest := rest DIV 256 END;
+    INC(used, 4); Skip(data, at);
+    IF (used = Block) OR (i = count) THEN result := result + Frozen(block, used); used := 0 END
+  END
+RETURN result
+END Starts;
+
+(* The element at at. value is the number, the length of a text or the count. at is
+   where the text begins. *)
+PROCEDURE Describing(data: BYTES; start: INTEGER; VAR reply: Reply);
+VAR r: Reply; type, end: INTEGER;
+BEGIN
+  r.data := data; r.at := start; type := data[r.at]; INC(r.at);
+  IF type = 58 THEN r.kind := Integer; r.value := NumberAt(data, r.at)
+  ELSIF (type = 36) OR (type = 42) THEN
+    r.value := NumberAt(data, r.at);
+    IF r.value < 0 THEN r.kind := Null; r.value := 0
+    ELSIF type = 36 THEN r.kind := Bulk
+    ELSE r.kind := Array; r.starts := Starts(data, r.at, r.value)
+    END
+  ELSE
+    IF type = 43 THEN r.kind := Simple ELSE r.kind := Error END;
+    end := r.at; SkipLine(data, end); r.value := end - 2 - r.at
+  END;
+  reply := r
+END Describing;
+
+(** Null, Integer, Simple, Bulk, Array or Error. Only an element of an array can be
+    an Error: an error that is the whole answer is the status of the call. *)
+PROCEDURE Kind*(reply: Reply): INTEGER;
+RETURN reply.kind
+END Kind;
+
+(** How many elements an array has, and 0 for anything else. *)
+PROCEDURE Count*(reply: Reply): INTEGER;
+VAR n: INTEGER;
+BEGIN IF reply.kind = Array THEN n := reply.value END
+RETURN n
+END Count;
+
+(* The status for reading a reply as something it is not. An error is never read
+   as a value. *)
+PROCEDURE Mismatch(reply: Reply): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF reply.kind = Null THEN status := NotFound
+  ELSIF reply.kind = Error THEN status := Classify(Slice(reply.data, reply.at, reply.value))
+  ELSE status := WrongType
+  END
+RETURN status
+END Mismatch;
+
+(** Read an Integer reply. Text that looks like a number is WrongType: use AsText
+    and Text.ParseInt. *)
+PROCEDURE AsInt*(reply: Reply; VAR value: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF reply.kind = Integer THEN value := reply.value; status := Ok ELSE status := Mismatch(reply) END
+RETURN status
+END AsInt;
+
+(** Read a Bulk or Simple reply. NotFound for null. *)
+PROCEDURE AsBytes*(reply: Reply; VAR value: BYTES): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (reply.kind = Bulk) OR (reply.kind = Simple) THEN
+    value := Slice(reply.data, reply.at, reply.value); status := Ok
+  ELSE status := Mismatch(reply)
+  END
+RETURN status
+END AsBytes;
+
+(** As AsBytes, for text. NotText if it is not UTF-8. *)
+PROCEDURE AsText*(reply: Reply; VAR value: STRING): INTEGER;
+VAR data: BYTES; status, at: INTEGER;
+BEGIN
+  status := AsBytes(reply, data);
+  IF (status = Ok) & (Text.Decode(data, value, at) # 0) THEN status := NotText END
+RETURN status
+END AsText;
+
+(** What the server said, for a reply of kind Error. Nothing is left out of it, also not a password that the server
+    repeats. *)
+PROCEDURE AsError*(reply: Reply; VAR message: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := WrongType;
+  IF reply.kind = Error THEN
+    message := Readable(Slice(reply.data, reply.at, reply.value)); status := Ok
+  END
+RETURN status
+END AsError;
+
+(** Element index, from zero, of an array. InvalidRange if there is none. An inner array is copied each time: take it
+    once, and read its elements from that. *)
+PROCEDURE Item*(reply: Reply; index: INTEGER; VAR item: Reply): INTEGER;
+VAR status, at, i: INTEGER;
+BEGIN
+  IF reply.kind # Array THEN status := Mismatch(reply)
+  ELSIF (index < 0) OR (index >= reply.value) THEN status := InvalidRange
+  ELSE
+    FOR i := 0 TO 3 DO at := at * 256 + reply.starts[4 * index + i] END;   (* LIMITS.md#short-pieces *)
+    Describing(reply.data, at, item); status := Ok
+  END
+RETURN status
+END Item;
+
+(** Item and AsText in one call. *)
+PROCEDURE TextAt*(reply: Reply; index: INTEGER; VAR value: STRING): INTEGER;
+VAR item: Reply; status: INTEGER;
+BEGIN
+  status := Item(reply, index, item);
+  IF status = Ok THEN status := AsText(item, value) END
+RETURN status
+END TextAt;
+
+(** Item and AsBytes in one call. *)
+PROCEDURE BytesAt*(reply: Reply; index: INTEGER; VAR value: BYTES): INTEGER;
+VAR item: Reply; status: INTEGER;
+BEGIN
+  status := Item(reply, index, item);
+  IF status = Ok THEN status := AsBytes(item, value) END
+RETURN status
+END BytesAt;
+
+(** Item and AsInt in one call. *)
+PROCEDURE IntAt*(reply: Reply; index: INTEGER; VAR value: INTEGER): INTEGER;
+VAR item: Reply; status: INTEGER;
+BEGIN
+  status := Item(reply, index, item);
+  IF status = Ok THEN status := AsInt(item, value) END
+RETURN status
+END IntAt;
+END Redis.

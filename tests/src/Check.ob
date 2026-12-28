@@ -1,0 +1,66 @@
+MODULE Check;
+(* The replies of Answers through one pipeline, read back as values. *)
+IMPORT Redis, Peer, Text;
+
+CONST Most = 200;
+
+VAR wire: BYTES; count: INTEGER; traces: ARRAY Most OF STRING;
+
+PROCEDURE Answer*(reply: BYTES; trace: STRING);
+BEGIN wire := wire + reply; traces[count] := trace; INC(count)
+END Answer;
+
+PROCEDURE Hex*(data: BYTES): STRING;
+CONST Digits = "0123456789abcdef";
+VAR s: STRING; i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(data) - 1 DO s := s + (STR(Digits[data[i] DIV 16]) + STR(Digits[data[i] MOD 16])) END
+RETURN s
+END Hex;
+
+PROCEDURE Walk(reply: Redis.Reply; VAR out: STRING);
+VAR data: BYTES; text: STRING; n, i: INTEGER; item: Redis.Reply;
+BEGIN
+  CASE Redis.Kind(reply) OF
+    Redis.Null: out := out + "N;";
+      ASSERT((Redis.AsText(reply, text) = Redis.NotFound) & (Redis.AsInt(reply, n) = Redis.NotFound))
+  | Redis.Integer: ASSERT(Redis.AsInt(reply, n) = Redis.Ok); out := out + ("I" + Text.FromInt(n) + ";");
+      ASSERT(Redis.AsBytes(reply, data) = Redis.WrongType)
+  | Redis.Simple: ASSERT(Redis.AsBytes(reply, data) = Redis.Ok); out := out + ("S" + Hex(data) + ";")
+  | Redis.Bulk: ASSERT(Redis.AsBytes(reply, data) = Redis.Ok); out := out + ("B" + Hex(data) + ";");
+      ASSERT(Redis.AsInt(reply, n) = Redis.WrongType); ASSERT(Redis.Item(reply, 0, item) = Redis.WrongType)
+  | Redis.Error: ASSERT(Redis.AsError(reply, text) = Redis.Ok);
+      out := out + ("E" + Hex(Text.Encode(text)) + ";");
+      ASSERT(Redis.AsBytes(reply, data) = Redis.ServerError); ASSERT(Redis.AsInt(reply, n) = Redis.ServerError)
+  | Redis.Array:
+      n := Redis.Count(reply); out := out + ("A" + Text.FromInt(n) + ";");
+      FOR i := 0 TO n - 1 DO ASSERT(Redis.Item(reply, i, item) = Redis.Ok); Walk(item, out) END;
+      ASSERT(Redis.Item(reply, n, item) = Redis.InvalidRange); ASSERT(Redis.Item(reply, -1, item) = Redis.InvalidRange);
+      ASSERT(Redis.AsBytes(reply, data) = Redis.WrongType)
+  END
+END Walk;
+
+(* size is that of the pieces the server sends, 0 for whole blocks. *)
+PROCEDURE Pipeline(size: INTEGER);
+VAR db: Redis.Client; cmd: Redis.Command; reply, first: Redis.Reply; trace, again: STRING; i, status: INTEGER;
+BEGIN
+  Peer.Scene("Check.Pipeline, pieces of " + Text.FromInt(size));
+  Peer.Open(db); Redis.Start(cmd, "PING");
+  FOR i := 1 TO count DO ASSERT(Redis.Queue(db, cmd) = Redis.Ok) END;
+  Peer.Hear(14 * count); Peer.Pieces(size); Peer.SayBytes(wire); Peer.Go;
+  FOR i := 0 TO count - 1 DO
+    status := Redis.Receive(db, reply); trace := "";
+    IF status = Redis.Ok THEN Walk(reply, trace) ELSE trace := "E" + Hex(Text.Encode(Redis.Message(db))) + ";" END;
+    ASSERT((status = Redis.Ok) = (traces[i][0] # "E")); ASSERT(trace = traces[i]);
+    IF i = 0 THEN first := reply END
+  END;
+  ASSERT(Redis.Receive(db, reply) = Redis.InvalidState); ASSERT(LEN(Peer.HeardBytes()) = 14 * count);
+  Redis.Close(db);
+  (* A reply outlives its connection. *)
+  Walk(first, again); ASSERT(again = traces[0])
+END Pipeline;
+
+PROCEDURE Run*;
+BEGIN ASSERT(count > 130); Pipeline(0); Pipeline(97)
+END Run;
+END Check.

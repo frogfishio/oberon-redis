@@ -1,0 +1,105 @@
+MODULE Cases;
+(* Inputs written by hand, and inputs by chance with a fixed seed. *)
+IMPORT Check, O := Oracle, M := Maker;
+
+VAR usual: O.Limits;
+
+PROCEDURE Read(wire: ARRAY OF BYTE);
+BEGIN M.Clear; M.Say(wire); Check.Reading(M.wire, M.used, usual)
+END Read;
+
+(* levels arrays of one element, one in the other, around wire. *)
+PROCEDURE Nested(levels: INTEGER; wire: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN
+  M.Clear; FOR i := 1 TO levels DO M.Head(42, 1) END; M.Say(wire); Check.Reading(M.wire, M.used, usual)
+END Nested;
+
+(* These follow the examples of the RESP specification at redis.io, from memory and not copied. *)
+PROCEDURE Examples;
+BEGIN
+  Read("+OK\r\n"::bytes); Read("-Error message\r\n"::bytes); Read(":0\r\n"::bytes); Read(":1000\r\n"::bytes);
+  Read("$5\r\nhello\r\n"::bytes); Read("$0\r\n\r\n"::bytes); Read("$-1\r\n"::bytes); Read("*0\r\n"::bytes);
+  Read("*2\r\n$5\r\nhello\r\n$5\r\nworld\r\n"::bytes); Read("*3\r\n:1\r\n:2\r\n:3\r\n"::bytes);
+  Read("*5\r\n:1\r\n:2\r\n:3\r\n:4\r\n$5\r\nhello\r\n"::bytes); Read("*-1\r\n"::bytes);
+  Read("*2\r\n*3\r\n:1\r\n:2\r\n:3\r\n*2\r\n+Hello\r\n-World\r\n"::bytes); Read("*3\r\n$5\r\nhello\r\n$-1\r\n$5\r\nworld\r\n"::bytes);
+  (* The stream of the first plan for this library. *)
+  Read("$3\r\nabc\r\n$-1\r\n$0\r\n\r\n-ERR failed\r\n:42\r\n"::bytes)
+END Examples;
+
+PROCEDURE Numbers;
+BEGIN
+  Read(":\r\n"::bytes); Read(":-\r\n"::bytes); Read(":+\r\n"::bytes); Read(":+5\r\n"::bytes); Read(":-0\r\n"::bytes);
+  Read(":007\r\n"::bytes); Read(":1 \r\n"::bytes); Read(":1.0\r\n"::bytes); Read(":--1\r\n"::bytes);
+  Read(":9223372036854775807\r\n"::bytes); Read(":9223372036854775808\r\n"::bytes);
+  Read(":-9223372036854775808\r\n"::bytes); Read(":-9223372036854775809\r\n"::bytes);
+  Read(":+9223372036854775807\r\n"::bytes); Read(":000000000000000000001\r\n"::bytes);
+  Read(":00000000000000000001\r\n"::bytes); Read(":1\n"::bytes); Read(":1\r\r\n"::bytes)
+END Numbers;
+
+PROCEDURE Lengths;
+BEGIN
+  Read("$\r\n"::bytes); Read("$-\r\n"::bytes); Read("$-2\r\n"::bytes); Read("$-10\r\n"::bytes); Read("$-01\r\n"::bytes);
+  Read("$+1\r\na\r\n"::bytes); Read("$1a\r\n"::bytes); Read("$01\r\na\r\n"::bytes);
+  Read("$9223372036854775807\r\n"::bytes); Read("$9223372036854775808\r\n"::bytes);
+  Read("$99999999999999999999\r\n"::bytes); Read("$999999999999999999999\r\n"::bytes);
+  Read("$67108865\r\n"::bytes); Read("$67108864\r\n"::bytes); Read("*-2\r\n"::bytes); Read("*+1\r\n:1\r\n"::bytes);
+  Read("*9223372036854775807\r\n"::bytes); Read("*1048577\r\n"::bytes); Read("*1048576\r\n"::bytes);
+  Read("*2\r\n*1\r\n:1\r\n*1048573\r\n"::bytes); Read("*2\r\n*1\r\n:1\r\n*1048574\r\n"::bytes);
+  Read("*2\r\n*1048575\r\n"::bytes); Read("*2\r\n*1048574\r\n"::bytes); Read("*1\r\n$-1\r\n"::bytes); Read("*1\r\n*-1\r\n"::bytes)
+END Lengths;
+
+PROCEDURE Ends;
+BEGIN
+  Read("$3\r\nabcd\r\n"::bytes); Read("$3\r\nab\r\n\r\n"::bytes); Read("$3\r\nabc\n"::bytes); Read("$3\r\nabc\r\r"::bytes);
+  Read("$0\r\n"::bytes); Read("$0\r\na\r\n"::bytes); Read("+a\rb\r\n"::bytes); Read("+a\n"::bytes); Read("+\r\n"::bytes); Read("-\r\n"::bytes)
+END Ends;
+
+PROCEDURE OtherThings;
+BEGIN
+  Read("PING\r\n"::bytes); Read("\r\n"::bytes); Read("_\r\n"::bytes); Read("#t\r\n"::bytes); Read(",1.5\r\n"::bytes);
+  Read("(1\r\n"::bytes); Read("!3\r\nabc\r\n"::bytes); Read("=7\r\ntxt:abc\r\n"::bytes); Read("%1\r\n+a\r\n:1\r\n"::bytes);
+  Read("~1\r\n:1\r\n"::bytes); Read(">1\r\n:1\r\n"::bytes); Read("|1\r\n+a\r\n:1\r\n"::bytes); Read("*1\r\n_\r\n"::bytes);
+  Read("\0"::bytes); Read("HTTP/1.1 400\r\n"::bytes)
+END OtherThings;
+
+PROCEDURE Has(l: O.Limits; which: INTEGER): BOOLEAN;
+RETURN (which = 0) & (l.depth > 0) OR (which = 1) & (l.elements > 0) OR (which = 2) & (l.text > 0)
+    OR (which = 3) & (l.bulk > 0) OR (which = 4)
+END Has;
+
+(* Whole and damaged replies, and limits that are just enough or one too small. *)
+PROCEDURE ByChance(cases: INTEGER);
+VAR i, k: INTEGER; limits: O.Limits;
+BEGIN
+  FOR i := 1 TO cases DO
+    REPEAT k := 1 + M.Below(4); IF k = 3 THEN k := 1 END; M.Replies(k) UNTIL M.used <= 400;
+    limits := usual;
+    IF i MOD 3 = 1 THEN M.Damage
+    ELSIF i MOD 3 = 2 THEN
+      limits := M.needs;
+      IF M.Below(10) < 7 THEN
+        REPEAT k := M.Below(5) UNTIL Has(limits, k);
+        IF k = 0 THEN DEC(limits.depth)
+        ELSIF k = 1 THEN DEC(limits.elements)
+        ELSIF k = 2 THEN DEC(limits.text)
+        ELSIF k = 3 THEN DEC(limits.bulk)
+        ELSE DEC(limits.bytes)
+        END
+      END;
+      IF M.Below(10) < 2 THEN M.Damage END
+    END;
+    Check.Reading(M.wire, M.used, limits)
+  END
+END ByChance;
+
+PROCEDURE Run*;
+VAR i: INTEGER;
+BEGIN
+  O.Defaults(usual); M.Seed(20261226);
+  Examples; Numbers; Lengths; Ends; OtherThings;
+  Nested(32, ":1\r\n"::bytes); Nested(33, ":1\r\n"::bytes); Nested(31, "*0\r\n"::bytes); Nested(32, "*0\r\n"::bytes);
+  ByChance(420);
+  Check.Writing(2); FOR i := 1 TO 43 DO Check.Writing(1 + M.Below(12)) END
+END Run;
+END Cases.

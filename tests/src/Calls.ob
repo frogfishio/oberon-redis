@@ -1,0 +1,157 @@
+MODULE Calls;
+(* The everyday calls: the bytes they send, and every answer they can get. *)
+IMPORT Redis, Peer;
+
+CONST Get = "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n";
+
+VAR db: Redis.Client;
+
+(* The server gets exactly these ASCII bytes and says reply. *)
+PROCEDURE Next(command, reply: STRING);
+BEGIN Peer.Answer(LEN(command), reply)
+END Next;
+
+PROCEDURE Sent(command: STRING; status, want: INTEGER);
+BEGIN ASSERT(Peer.Heard() = command); ASSERT(Peer.Is(status, want))
+END Sent;
+
+PROCEDURE Everyday;
+CONST
+  Set = "*3\r\n$3\r\nSET\r\n$3\r\na b\r\n$0\r\n\r\n";
+  SetFor = "*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nEX\r\n$2\r\n60\r\n";
+  Del = "*2\r\n$3\r\nDEL\r\n$1\r\nk\r\n";
+  Exists = "*2\r\n$6\r\nEXISTS\r\n$1\r\nk\r\n";
+  Incr = "*3\r\n$6\r\nINCRBY\r\n$1\r\nk\r\n$20\r\n-9223372036854775808\r\n";
+  Expire = "*3\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$1\r\n9\r\n";
+VAR value: STRING; n: INTEGER; found: BOOLEAN;
+BEGIN
+  Peer.Open(db);
+  Next(Set, "+OK\r\n"); Sent(Set, Redis.Set(db, "a b", ""), Redis.Ok);
+  Next(SetFor, "+OK\r\n"); Sent(SetFor, Redis.SetFor(db, "k", "v", 60), Redis.Ok);
+  value := "old";
+  Next(Get, "$-1\r\n"); Sent(Get, Redis.Get(db, "k", value), Redis.NotFound); ASSERT(value = "old");
+  Next(Get, "$0\r\n\r\n"); Sent(Get, Redis.Get(db, "k", value), Redis.Ok); ASSERT(value = "");
+  Next(Get, "$2\r\n\u{E9}\r\n"); Sent(Get, Redis.Get(db, "k", value), Redis.Ok); ASSERT(value = "\u{E9}");
+  Next(Del, ":1\r\n"); Sent(Del, Redis.Delete(db, "k"), Redis.Ok);
+  Next(Del, ":0\r\n"); Sent(Del, Redis.Delete(db, "k"), Redis.NotFound);
+  Next(Exists, ":1\r\n"); Sent(Exists, Redis.Exists(db, "k", found), Redis.Ok); ASSERT(found);
+  Next(Exists, ":0\r\n"); Sent(Exists, Redis.Exists(db, "k", found), Redis.Ok); ASSERT(~found);
+  Next(Incr, ":-7\r\n"); Sent(Incr, Redis.Increment(db, "k", -9223372036854775807 - 1, n), Redis.Ok); ASSERT(n = -7);
+  Next(Expire, ":1\r\n"); Sent(Expire, Redis.Expire(db, "k", 9), Redis.Ok);
+  Next(Expire, ":0\r\n"); Sent(Expire, Redis.Expire(db, "k", 9), Redis.NotFound);
+  (* These send nothing: the next bytes heard are those of the next command. *)
+  ASSERT(Redis.Expire(db, "k", 0) = Redis.InvalidRange); ASSERT(Redis.SetFor(db, "k", "v", 0) = Redis.InvalidRange);
+  ASSERT(Redis.SetFor(db, "k", "v", -1) = Redis.InvalidRange);
+  Next(Del, ":1\r\n"); Sent(Del, Redis.Delete(db, "k"), Redis.Ok);
+  Redis.Close(db)
+END Everyday;
+
+(* An error is one answer: outputs stay, the words are kept until the next call,
+   and the connection goes on. *)
+PROCEDURE Refused(reply: STRING; status: INTEGER; message: STRING);
+VAR value: STRING;
+BEGIN
+  value := "old"; Next(Get, reply); Sent(Get, Redis.Get(db, "k", value), status);
+  ASSERT(value = "old"); ASSERT(Redis.Message(db) = message);
+  ASSERT(Redis.Explain(db, status) = Redis.Describe(status) + " It said: " + message);
+  ASSERT(Redis.Explain(db, Redis.NotText) = Redis.Describe(Redis.NotText));
+  ASSERT(Redis.Uncertain(db) = 0);
+  Next(Get, "$1\r\nv\r\n"); Sent(Get, Redis.Get(db, "k", value), Redis.Ok);
+  ASSERT((value = "v") & (Redis.Message(db) = ""))
+END Refused;
+
+PROCEDURE Errors;
+BEGIN
+  Peer.Open(db);
+  Refused("-ERR unknown command 'x'\r\n", Redis.ServerError, "ERR unknown command 'x'");
+  Refused("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n", Redis.WrongType,
+    "WRONGTYPE Operation against a key holding the wrong kind of value");
+  Refused("-WRONGTYPES no\r\n", Redis.ServerError, "WRONGTYPES no");
+  Refused("-NOAUTH Authentication required.\r\n", Redis.Denied, "NOAUTH Authentication required.");
+  Refused("-NOPERM no permissions\r\n", Redis.Denied, "NOPERM no permissions");
+  Refused("-MOVED 3999 127.0.0.1:6381\r\n", Redis.ServerError, "MOVED 3999 127.0.0.1:6381");
+  Refused("-LOADING\r\n", Redis.ServerError, "LOADING");
+  Refused("-ERR \u{1B}[31m\t\u{9B}\u{E9}\r\n", Redis.ServerError, "ERR ?[31m??\u{E9}");
+  Redis.Close(db)
+END Errors;
+
+(* The n-th kind of call. Its variables must not change. *)
+PROCEDURE Make(which: INTEGER): INTEGER;
+VAR n, status: INTEGER; value: STRING; found: BOOLEAN;
+BEGIN
+  n := 5; value := "old"; found := TRUE;
+  CASE which OF
+    0: status := Redis.Set(db, "k", "v")
+  | 1: status := Redis.Get(db, "k", value)
+  | 2: status := Redis.Delete(db, "k")
+  | 3: status := Redis.Exists(db, "k", found)
+  | 4: status := Redis.Increment(db, "k", 1, n)
+  | 5: status := Redis.Expire(db, "k", 1)
+  END;
+  ASSERT((n = 5) & (value = "old") & found)
+RETURN status
+END Make;
+
+(* An answer that a command cannot have means that the two sides disagree about
+   which answer comes next. *)
+PROCEDURE Strange(which: INTEGER; reply: STRING);
+BEGIN
+  Peer.Scene("Calls.Strange, " + reply);
+  Peer.Open(db); Peer.Answer(20, reply);
+  ASSERT(Make(which) = Redis.Corrupt); ASSERT(Redis.Uncertain(db) = 1);
+  ASSERT(LEN(Peer.Heard()) = 20);
+  ASSERT(Make(which) = Redis.Lost); ASSERT(Redis.Uncertain(db) = 0);
+  Redis.Close(db); ASSERT(Make(which) = Redis.Closed)
+END Strange;
+
+(* Inside MULTI the server only puts the command aside. That is no value. *)
+PROCEDURE Queued;
+VAR which: INTEGER;
+BEGIN
+  Peer.Open(db);
+  FOR which := 0 TO 5 DO
+    Peer.Answer(20, "+QUEUED\r\n"); ASSERT(Make(which) = Redis.InvalidState); ASSERT(LEN(Peer.Heard()) = 20);
+    (* Take the rest of the command, whatever its length. *)
+    Redis.Close(db); Peer.HearAll; Peer.Go; ASSERT(LEN(Peer.Heard()) < 40); Peer.Open(db)
+  END;
+  Redis.Close(db)
+END Queued;
+
+PROCEDURE NotText;
+VAR value: STRING; data: BYTES; raw: ARRAY 8 OF BYTE; i: INTEGER;
+BEGIN
+  raw := "$2\r\n..\r\n"::bytes; raw[4] := 255; raw[5] := 0;
+  Peer.Open(db); value := "old";
+  FOR i := 1 TO 2 DO Peer.Hear(LEN(Get)); Peer.SayBytes(BYTES(raw)); Peer.Go;
+    IF i = 1 THEN ASSERT(Peer.Is(Redis.Get(db, "k", value), Redis.NotText)); ASSERT(value = "old")
+    ELSE ASSERT(Peer.Is(Redis.GetBytes(db, "k", data), Redis.Ok)); ASSERT((LEN(data) = 2) & (data[0] = 255) & (data[1] = 0))
+    END;
+    ASSERT(Peer.Heard() = Get)
+  END;
+  Redis.Close(db)
+END NotText;
+
+(* Megabytes of every byte value, both ways. *)
+PROCEDURE Large;
+VAR block: ARRAY 65536 OF BYTE; data, back, wire: BYTES; i, x: INTEGER;
+BEGIN
+  x := 1;
+  FOR i := 0 TO LEN(block) - 1 DO x := (x * 1103515245 + 12345) MOD 2147483648; block[i] := x DIV 65536 MOD 256 END;
+  FOR i := 1 TO 32 DO block[i] := i; data := data + BYTES(block) END;
+  Peer.Open(db);
+  Peer.Hear(LEN(data) + 32); Peer.Say("+OK\r\n"); Peer.Go;
+  ASSERT(Peer.Is(Redis.SetBytes(db, "k", data), Redis.Ok)); wire := Peer.HeardBytes();
+  FOR i := 0 TO LEN(data) - 1 DO ASSERT(wire[30 + i] = data[i]) END;
+  Peer.Hear(LEN(Get)); Peer.Say("$2097152\r\n"); Peer.SayBytes(data); Peer.Say("\r\n"); Peer.Go;
+  ASSERT(Peer.Is(Redis.GetBytes(db, "k", back), Redis.Ok)); ASSERT(back = data); ASSERT(Peer.Heard() = Get);
+  Redis.Close(db)
+END Large;
+
+PROCEDURE Run*;
+BEGIN
+  Peer.Scene("Calls.Everyday"); Everyday; Peer.Scene("Calls.Errors"); Errors; Peer.Scene("Calls.Queued"); Queued; Peer.Scene("Calls.NotText"); NotText; Peer.Scene("Calls.Large"); Large;
+  Strange(0, ":1\r\n"); Strange(0, "+PONG\r\n"); Strange(0, "$-1\r\n"); Strange(0, "*0\r\n");
+  Strange(1, ":1\r\n"); Strange(1, "+OK\r\n"); Strange(1, "*1\r\n:1\r\n");
+  Strange(2, "$1\r\n1\r\n"); Strange(3, "$-1\r\n"); Strange(4, "+OK\r\n"); Strange(5, "$1\r\n1\r\n")
+END Run;
+END Calls.

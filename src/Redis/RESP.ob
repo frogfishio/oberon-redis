@@ -1,0 +1,373 @@
+(** RESP2, the Redis wire format, without a heap: an incremental reader for
+    replies and a writer for commands. It does no input or output. *)
+MODULE Redis.RESP;
+IMPORT Bytes, Fmt := IO.Fmt, Parse := Text.Parse;
+
+CONST
+  (** Done, or an event is there. *)
+  Ok* = 0;
+  (** Every byte was used and the element is not complete. Call again with the bytes that follow. *)
+  NeedMore* = 1;
+  (** A range, a count or a limit that makes no sense. *)
+  InvalidRange* = 2;
+  (** The output does not fit. Nothing was written. *)
+  NoSpace* = 3;
+  (** Over a limit. *)
+  TooLarge* = 4;
+  (** The input ended inside a reply. *)
+  Truncated* = 5;
+  (** This is not RESP. *)
+  Corrupt* = 6;
+  (** A type of RESP3, which the server uses only when it was asked to. *)
+  Unsupported* = 7;
+
+  (* What an element is. *)
+  (** A kind of element: no value. *)
+  Null* = 0;
+  (** A kind of element: a number, in Event.value. *)
+  Integer* = 1;
+  (** A kind of element: a short text in one line. *)
+  Simple* = 2;
+  (** A kind of element: a string of any bytes, whose length is in Event.value. *)
+  Bulk* = 3;
+  (** A kind of element: Event.value elements follow, each with events of its own. *)
+  Array* = 4;
+  (** A kind of element: a message about what went wrong. *)
+  Error* = 5;
+  (** The deepest nesting that any limits can allow. *)
+  MaxDepth* = 32;   (* LIMITS.md#depth *)
+  (** The largest value of any other limit. *)
+  MaxLength* = 2147483647;   (* LIMITS.md#sizes-of-redis *)
+  (** The most arguments in one command, as in Redis itself. *)
+  MaxArguments* = 1048576;   (* LIMITS.md#sizes-of-redis *)
+  (** The most bytes in one argument, the default of Redis. *)
+  MaxArgument* = 536870912;   (* LIMITS.md#sizes-of-redis *)
+
+  (* Where the reader stands. *)
+
+  AtType = 0;
+  AtNumber = 1;
+  AtNumberEnd = 2;
+  AtText = 3;
+  AtTextEnd = 4;
+  AtBody = 5;
+  AtBodyReturn = 6;
+  AtBodyEnd = 7;
+
+  CR = 13;
+  LF = 10;
+  NumberSize = 20;   (* LIMITS.md#short-pieces *)
+
+TYPE
+  (** The largest reply that a reader accepts. Defaults fills it in.
+      maxDepth: arrays inside arrays, where a flat array has depth 1. maxElements: elements of all arrays of one reply.
+      maxText: bytes of one simple string or error. maxBulk: bytes of one bulk string. maxBytes: bytes of one whole
+      reply, with everything around the values. *)
+  Limits* = RECORD
+    maxDepth*,       (* arrays inside arrays; a flat array has depth 1 *)
+    maxElements*,    (* elements of all arrays of one reply *)
+    maxText*,        (* bytes of one simple string or error *)
+    maxBulk*,        (* bytes of one bulk string *)
+    maxBytes*: INTEGER  (* bytes of one whole reply, framing included *)
+  END;
+
+  (** One element, or one piece of a string that arrived in several pieces.
+      kind: Null, Integer, Simple, Bulk, Array or Error. value: the integer, the number of elements of the array, or the
+      length of the bulk string. part: the bytes of this piece, in the src of this call. last: no more pieces of this
+      element follow. depth: 0 for a reply itself, 1 for an element of its array. done: this event completes the reply. *)
+  Event* = RECORD
+    kind*: INTEGER;      (* Null, Integer, Simple, Bulk, Array or Error *)
+    value*: INTEGER;     (* the integer, the elements of the array or the length of the bulk string *)
+    part*: Bytes.Range;  (* the bytes of this piece, in the src of this call *)
+    last*: BOOLEAN;      (* no more pieces of this element follow *)
+    depth*: INTEGER;     (* 0 for a reply itself, 1 for an element of its array *)
+    done*: BOOLEAN       (* this event completes the reply *)
+  END;
+
+  (** The place in the input. A fresh one is ready, with the default limits. *)
+  Reader* = RECORD
+    limits: Limits; limited: BOOLEAN;
+    state, kind, want, depth, elements, bytes, offset, failure: INTEGER;
+    size: INTEGER;                       (* bytes in number, or of the text so far *)
+    number: ARRAY NumberSize OF BYTE;
+    value: INTEGER;
+    left: ARRAY MaxDepth OF INTEGER      (* elements still to come, per open array *)
+  END;
+
+(** Depth 32, 1048576 elements, 64 KiB of text, 64 MiB for a string and for a reply. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN
+  limits.maxDepth := MaxDepth; limits.maxElements := 1048576; limits.maxText := 65536;   (* LIMITS.md#usual-sizes *)
+  limits.maxBulk := 67108864; limits.maxBytes := 67108864   (* LIMITS.md#usual-sizes *)
+END Defaults;
+
+(** Start again at the beginning of a reply. The limits stay. *)
+PROCEDURE Reset*(VAR r: Reader);
+BEGIN
+  r.state := AtType; r.depth := 0; r.elements := 0; r.bytes := 0;
+  r.offset := 0; r.failure := Ok
+END Reset;
+
+PROCEDURE Fits(value, max: INTEGER): BOOLEAN;
+RETURN (value >= 0) & (value <= max)
+END Fits;
+
+(** Set the limits and Reset. InvalidRange changes nothing. *)
+PROCEDURE SetLimits*(VAR r: Reader; limits: Limits): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := InvalidRange;
+  IF Fits(limits.maxDepth, MaxDepth) & Fits(limits.maxElements, MaxLength)
+     & Fits(limits.maxText, MaxLength) & Fits(limits.maxBulk, MaxLength)
+     & Fits(limits.maxBytes, MaxLength) THEN
+    r.limits := limits; r.limited := TRUE; Reset(r); status := Ok
+  END
+RETURN status
+END SetLimits;
+
+PROCEDURE Advance(VAR r: Reader; VAR rest: Bytes.Range; count: INTEGER);
+BEGIN
+  INC(r.offset, count); INC(r.bytes, count);
+  INC(rest.start, count); DEC(rest.count, count)
+END Advance;
+
+PROCEDURE TypeOf(VAR r: Reader; c: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := NeedMore; r.size := 0;
+  CASE c OF
+    43: r.kind := Simple; r.state := AtText      (* + *)
+  | 45: r.kind := Error; r.state := AtText       (* - *)
+  | 58: r.kind := Integer; r.state := AtNumber   (* : *)
+  | 36: r.kind := Bulk; r.state := AtNumber      (* $ *)
+  | 42: r.kind := Array; r.state := AtNumber     (* * *)
+  | 33, 35, 37, 40, 44, 61, 62, 95, 124, 126: status := Unsupported
+  ELSE status := Corrupt
+  END
+RETURN status
+END TypeOf;
+
+(* A length is digits, or -1 for null. Only an integer has other signs. *)
+PROCEDURE Allowed(r: Reader; c: INTEGER): BOOLEAN;
+VAR ok, negative: BOOLEAN;
+BEGIN
+  IF r.kind = Integer THEN
+    ok := (c >= 48) & (c <= 57) OR (r.size = 0) & ((c = 43) OR (c = 45))
+  ELSE
+    negative := (r.size > 0) & (r.number[0] = 45);
+    ok := ~negative & (c >= 48) & (c <= 57) OR (r.size = 0) & (c = 45)
+          OR negative & (r.size = 1) & (c = 49)
+  END
+RETURN ok
+END Allowed;
+
+PROCEDURE Number(VAR r: Reader; c: INTEGER): INTEGER;
+VAR status, at: INTEGER;
+BEGIN
+  status := NeedMore;
+  IF c = CR THEN
+    (* No digits, or a number over 64 bits. *)
+    IF Parse.IntegerBytesPrefix(r.number, r.size, r.value, at) # Parse.Ok THEN status := Corrupt
+    ELSE r.state := AtNumberEnd END
+  ELSIF (r.size < NumberSize) & Allowed(r, c) THEN r.number[r.size] := c; INC(r.size)
+  ELSE status := Corrupt
+  END
+RETURN status
+END Number;
+
+(* The element in e is complete. *)
+PROCEDURE Close(VAR r: Reader; VAR e: Event);
+BEGIN
+  e.last := TRUE; r.state := AtType;
+  WHILE (r.depth > 0) & (r.left[r.depth - 1] = 1) DO DEC(r.depth) END;
+  IF r.depth > 0 THEN DEC(r.left[r.depth - 1])
+  ELSE e.done := TRUE; r.elements := 0; r.bytes := 0
+  END
+END Close;
+
+(* The line feed after a number is next. It is not consumed on failure. *)
+PROCEDURE Header(VAR r: Reader; VAR rest: Bytes.Range; VAR e: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  e.value := r.value; status := Ok;
+  IF (r.kind # Integer) & (r.value < 0) THEN e.kind := Null; e.value := 0 END;
+  IF e.kind = Bulk THEN
+    IF (r.value > r.limits.maxBulk) OR (r.value > r.limits.maxBytes - r.bytes - 3) THEN status := TooLarge   (* LIMITS.md#fixed-by-the-standard *)
+    ELSE
+      r.want := r.value; Advance(r, rest, 1); status := NeedMore;
+      IF r.want = 0 THEN r.state := AtBodyReturn ELSE r.state := AtBody END
+    END
+  ELSIF e.kind = Array THEN
+    IF (r.depth >= r.limits.maxDepth) OR (r.value > r.limits.maxElements - r.elements) THEN status := TooLarge
+    ELSE
+      Advance(r, rest, 1); INC(r.elements, r.value);
+      IF r.value = 0 THEN Close(r, e)
+      ELSE r.left[r.depth] := r.value; INC(r.depth); r.state := AtType; e.last := TRUE
+      END
+    END
+  ELSE Advance(r, rest, 1); Close(r, e)
+  END
+RETURN status
+END Header;
+
+PROCEDURE Body(VAR r: Reader; VAR rest: Bytes.Range; VAR e: Event);
+VAR count: INTEGER;
+BEGIN
+  count := r.want; IF count > rest.count THEN count := rest.count END;
+  e.part.start := rest.start; e.part.count := count;
+  DEC(r.want, count); Advance(r, rest, count);
+  IF r.want = 0 THEN r.state := AtBodyReturn END
+END Body;
+
+PROCEDURE Text(VAR r: Reader; src: ARRAY OF BYTE; VAR rest: Bytes.Range; VAR e: Event): INTEGER;
+VAR status, c: INTEGER;
+BEGIN
+  c := src[rest.start]; status := NeedMore;
+  IF c = CR THEN r.state := AtTextEnd; Advance(r, rest, 1)
+  ELSIF c = LF THEN status := Corrupt
+  ELSIF r.size >= r.limits.maxText THEN status := TooLarge
+  ELSE
+    IF e.part.count = 0 THEN e.part.start := rest.start END;
+    INC(e.part.count); INC(r.size); Advance(r, rest, 1)
+  END
+RETURN status
+END Text;
+
+PROCEDURE Step(VAR r: Reader; src: ARRAY OF BYTE; VAR rest: Bytes.Range; VAR e: Event): INTEGER;
+VAR status, c: INTEGER;
+BEGIN
+  c := src[rest.start]; status := NeedMore;
+  CASE r.state OF
+    AtType: status := TypeOf(r, c); e.kind := r.kind; e.depth := r.depth;
+      IF status = NeedMore THEN Advance(r, rest, 1) END
+  | AtNumber: status := Number(r, c);
+      IF status = NeedMore THEN Advance(r, rest, 1) END
+  | AtNumberEnd: IF c = LF THEN status := Header(r, rest, e) ELSE status := Corrupt END
+  | AtText: status := Text(r, src, rest, e)
+  | AtBody: Body(r, rest, e)
+  | AtBodyReturn:
+      IF c = CR THEN r.state := AtBodyEnd; Advance(r, rest, 1) ELSE status := Corrupt END
+  | AtTextEnd, AtBodyEnd:
+      IF c = LF THEN Advance(r, rest, 1); Close(r, e); status := Ok ELSE status := Corrupt END
+  END
+RETURN status
+END Step;
+
+(** Take the next event from the bytes of src that rest names, and move rest past
+    what was used. Ok gives an event. NeedMore means rest is empty: call again
+    with the bytes that follow. A string gives one event if it is all there, and
+    otherwise pieces, of which only the final one has last set, after the end of
+    the string was checked. It can be empty.
+    After any other status event is unchanged and rest starts at the offending
+    byte. That failure is final: Next repeats it until Reset. *)
+PROCEDURE Next*(VAR r: Reader; src: ARRAY OF BYTE; VAR rest: Bytes.Range; VAR event: Event): INTEGER;
+VAR status: INTEGER; e: Event;
+BEGIN
+  IF ~r.limited THEN Defaults(r.limits); r.limited := TRUE END;
+  IF r.failure # Ok THEN status := r.failure
+  ELSIF ~Bytes.ValidRange(LEN(src), rest.start, rest.count) THEN status := InvalidRange
+  ELSE
+    status := NeedMore; e.kind := r.kind; e.value := 0; e.depth := r.depth;
+    IF (r.kind = Bulk) & (r.state # AtType) THEN e.value := r.value END;
+    WHILE (status = NeedMore) & (rest.count > 0) DO
+      IF r.bytes >= r.limits.maxBytes THEN status := TooLarge
+      ELSE status := Step(r, src, rest, e)
+      END
+    END;
+    IF (status = NeedMore) & (e.part.count > 0) THEN status := Ok END;
+    IF status = Ok THEN event := e
+    ELSIF status # NeedMore THEN r.failure := status
+    END
+  END
+RETURN status
+END Next;
+
+(** The input has ended. Ok between replies, Truncated inside one, or the
+    failure that Next reported. *)
+PROCEDURE Finish*(r: Reader): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := r.failure;
+  IF (status = Ok) & ((r.state # AtType) OR (r.depth > 0)) THEN status := Truncated END
+RETURN status
+END Finish;
+
+(** How many bytes were used since Reset. After a failure, the offset of the
+    offending byte. *)
+PROCEDURE Position*(r: Reader): INTEGER;
+RETURN r.offset
+END Position;
+
+(* ---- Commands ---- *)
+
+(* type, count and a line end, or nothing at all. *)
+PROCEDURE Line(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; type, count: INTEGER): INTEGER;
+VAR digits: ARRAY NumberSize OF BYTE; n, i, status: INTEGER;
+BEGIN
+  n := Fmt.Decimal(digits, count);
+  IF (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF n + 3 > LEN(dst) - used THEN status := NoSpace
+  ELSE
+    dst[used] := type;
+    FOR i := 0 TO n - 1 DO dst[used + 1 + i] := digits[i] END;
+    dst[used + n + 1] := CR; dst[used + n + 2] := LF;
+    INC(used, n + 3); status := Ok
+  END
+RETURN status
+END Line;
+
+(** Append the start of a command to the first used bytes of dst. The name of the
+    command counts as an argument, and exactly that many must follow. *)
+PROCEDURE BeginCommand*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; arguments: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF arguments < 1 THEN status := InvalidRange
+  ELSIF arguments > MaxArguments THEN status := TooLarge
+  ELSE status := Line(dst, used, 42, arguments)
+  END
+RETURN status
+END BeginCommand;
+
+(** Append the start of an argument of count bytes. The caller sends those bytes
+    and then the output of EndArgument. For arguments that are not in one array. *)
+PROCEDURE BeginArgument*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; count: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF count < 0 THEN status := InvalidRange
+  ELSIF count > MaxArgument THEN status := TooLarge
+  ELSE status := Line(dst, used, 36, count)
+  END
+RETURN status
+END BeginArgument;
+
+(** Append the end of an argument that BeginArgument has begun, after its bytes. *)
+PROCEDURE EndArgument*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF LEN(dst) - used < 2 THEN status := NoSpace   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE dst[used] := CR; dst[used + 1] := LF; INC(used, 2); status := Ok
+  END
+RETURN status
+END EndArgument;
+
+(** Append one whole argument, any bytes. dst and src must be different arrays. *)
+PROCEDURE Argument*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER;
+                    src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status, end: INTEGER; head: ARRAY NumberSize + 3 OF BYTE; n: INTEGER;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) OR (used < 0) OR (used > LEN(dst)) THEN
+    status := InvalidRange
+  ELSE
+    status := BeginArgument(head, n, part.count);
+    IF (status = Ok) & (n + part.count + 2 > LEN(dst) - used) THEN status := NoSpace END;
+    IF status = Ok THEN
+      end := used;
+      ASSERT(Bytes.Copy(head, 0, n, dst, end)); INC(end, n);
+      ASSERT(Bytes.Copy(src, part.start, part.count, dst, end)); INC(end, part.count);
+      status := EndArgument(dst, end); used := end
+    END
+  END
+RETURN status
+END Argument;
+END Redis.RESP.

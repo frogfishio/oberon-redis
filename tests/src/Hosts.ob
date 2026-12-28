@@ -1,0 +1,118 @@
+MODULE Hosts;
+(* Host names: which addresses are tried, in which order and for how long, what goes to
+   whom, and which step an error blames. Connecting to 127.0.0.2 hangs while Silent
+   is on. 0.0.0.0 and :: reach this machine, but are not loopback addresses. *)
+IMPORT Redis, Certificates := TLS.Certificates, Peer, Wire, Silent, TCP := Net.TCP, IO, Time, Text;
+
+CONST Host = "db.example";
+
+VAR db: Redis.Client; plain: Redis.Options; clock: Time.Clock; start: Time.Instant;
+
+PROCEDURE Took(least, most: INTEGER);
+VAR took: Time.Duration;
+BEGIN
+  ASSERT(Time.Since(clock, start, took)); ASSERT(Time.InMilliseconds(took) >= least); ASSERT(Time.InMilliseconds(took) < most)
+END Took;
+
+PROCEDURE Open(host: STRING; port: INTEGER; o: Redis.Options): INTEGER;
+BEGIN Time.Now(clock, start)
+RETURN Redis.ConnectWith(db, host, port, o)
+END Open;
+
+PROCEDURE Good(list: STRING; six: BOOLEAN; o: Redis.Options);
+VAR port: INTEGER;
+BEGIN
+  IF LEN(list) > 0 THEN Peer.Name(list) END;
+  IF six THEN Peer.AcceptSix; port := Peer.portSix ELSE Peer.Accept; port := Peer.port END;
+  IF LEN(o.password) > 0 THEN Peer.Hear(21); Peer.Say("+OK\r\n") END;
+  Peer.Go; ASSERT(Open(Host, port, o) = Redis.Ok)
+END Good;
+
+PROCEDURE Bad(list: STRING; port: INTEGER; o: Redis.Options; want: INTEGER);
+BEGIN
+  IF LEN(list) > 0 THEN Peer.Name(list); Peer.Go END;
+  ASSERT(Open(Host, port, o) = want); ASSERT(Peer.Untouched()); ASSERT(Peer.Is(Redis.Set(db, "k", "v"), Redis.Closed))
+END Bad;
+
+PROCEDURE Order;
+VAR o: Redis.Options;
+BEGIN
+  Good("127.0.0.1", FALSE, plain); Redis.Close(db);
+  (* The first refuses, the second takes it. *)
+  Good("127.0.0.1 ::1", TRUE, plain); Took(0, 4000); Redis.Close(db);
+  (* The first never answers, and has half of the time. *)
+  Silent.Begin(Peer.port); o := plain; o.timeoutMillis := 4000; Good("127.0.0.2 127.0.0.1", FALSE, o); Took(1700, 4000); Redis.Close(db);
+  (* No answer about IPv6 costs a quarter of a second. *)
+  o.timeoutMillis := 8000; Good("127.0.0.1 -6", FALSE, o); Took(240, 3900); Redis.Close(db); Peer.Settle
+END Order;
+
+PROCEDURE Steps;
+VAR o: Redis.Options;
+BEGIN
+  Bad("!", Peer.port, plain, Redis.NoHost); ASSERT(Redis.Explain(db, Redis.NoHost) = "The host name could not be looked up.");
+  Bad("127.0.0.1 ::1", 1, plain, Redis.CannotOpen);
+  o := plain; o.timeoutMillis := 1600; Bad("127.0.0.2", Peer.port, o, Redis.CannotOpen); Took(1400, 5000); Silent.End;
+  ASSERT(Open(Host, Peer.port, o) = Redis.NoHost); Took(700, 5000); Peer.Settle;
+  o := plain; o.timeoutMillis := 1; ASSERT(Open("localhost", 1, o) = Redis.CannotOpen);
+  o.nameServers := "nobody"; Bad("", Peer.port, o, Redis.InvalidRange)
+END Steps;
+
+(* The first that takes the connection is the only one, whatever it says then. *)
+PROCEDURE Once;
+VAR o: Redis.Options; second: TCP.Listener; port: INTEGER;
+BEGIN
+  port := Peer.port; Wire.ListenSix(second, port); o := plain; o.password := "p";
+  Peer.Name("127.0.0.1 ::1"); Peer.Accept; Peer.Answer(21, "-WRONGPASS no\r\n"); ASSERT(Open(Host, port, o) = Redis.Denied);
+  Peer.Name("127.0.0.1 ::1"); Peer.Accept; Peer.Hang; Peer.Go; ASSERT(Open(Host, port, o) = Redis.Lost);
+  o.timeoutMillis := 2000; Peer.Name("127.0.0.1 ::1"); Peer.Accept; Peer.Go; ASSERT(Open(Host, port, o) = Redis.Timeout);
+  (* This does not wait. Every connection to the second address would come from the calls above, and the last of them ended with a wait of
+     two seconds after its own connection. A look too early could only miss one, not see one that nobody made. *)
+  ASSERT(Wire.Untaken(second) = 0); ASSERT(TCP.CloseListener(second) = IO.Ok)
+END Once;
+
+(* What counts is the address, not the name, and the one that was connected to. *)
+PROCEDURE Rules;
+VAR o: Redis.Options; cmd: Redis.Command; reply: Redis.Reply;
+BEGIN
+  o := plain; o.password := "p"; Redis.Start(cmd, "AUTH"); Redis.Add(cmd, "p");
+  Bad("0.0.0.0 ::", Peer.port, o, Redis.PlainText); Bad("0.0.0.0 ::", Peer.portSix, o, Redis.PlainText);
+  Bad("127.0.0.1 ::", Peer.portSix, o, Redis.CannotOpen);
+  Good("0.0.0.0 127.0.0.1", FALSE, o); Peer.Answer(21, "+OK\r\n"); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.Ok)); Redis.Close(db);
+  (* Without a password anyone will do, and AUTH is then held back from a remote one. *)
+  Good("127.0.0.1 ::", TRUE, plain); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.PlainText)); Redis.Close(db);
+  o.allowPlainPassword := TRUE; Good("127.0.0.1 ::", TRUE, o); Redis.Close(db)
+END Rules;
+
+(* With TLS a password may go anywhere, but nothing is said before the server has proved who it is. *)
+PROCEDURE Protected;
+VAR o: Redis.Options; heard: BYTES; at: INTEGER;
+  PROCEDURE Greeted(host: STRING; want: INTEGER);
+  BEGIN
+    ASSERT(Peer.Is(Redis.ConnectWith(db, host, Peer.port, o), want)); heard := Peer.HeardBytes(); ASSERT((LEN(heard) > 100) & (heard[0] = 22) & (heard[1] = 3))
+  END Greeted;
+BEGIN
+  o := plain; o.password := "p"; o.tls := TRUE;
+  Peer.Name("0.0.0.0"); Peer.Accept; Peer.Say("-ERR what?\r\n"); Peer.HearAll; Peer.Go; Greeted(Host, Redis.NotSecure);
+  ASSERT(Text.StartsWith(Redis.Explain(db, Redis.NotSecure), "The connection to the server could not be protected. ")); ASSERT(LEN(Redis.Explain(db, Redis.NotSecure)) > 60);
+  o.timeoutMillis := 500; Peer.Accept; Peer.HearAll; Peer.Go; Time.Now(clock, start); Greeted("127.0.0.1", Redis.Timeout); Took(450, 3000);
+  Peer.Accept; Peer.Hang; Peer.Go; ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.NotSecure));
+  (* Authorities of one's own that could not be loaded: nobody is trusted, whether the program looked or not. That is told
+     before anybody is asked, so also if there is no server. *)
+  at := Certificates.LoadFile("no-such-file.pem", o.roots, at); o.timeoutMillis := plain.timeoutMillis;
+  ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", 1, o), Redis.NotSecure)); ASSERT(Peer.Is(Redis.ConnectWith(db, Host, Peer.port, o), Redis.NotSecure));
+  ASSERT(Text.Contains(Redis.Explain(db, Redis.NotSecure), "Your own authorities could not be loaded")); ASSERT(Peer.Untouched())
+END Protected;
+
+(* These ask no name server. *)
+PROCEDURE Local;
+  PROCEDURE Near(host: STRING);
+  BEGIN Peer.AcceptSix; Peer.Go; ASSERT(Open(host, Peer.portSix, plain) = Redis.Ok); Redis.Close(db); ASSERT(Peer.Untouched())
+  END Near;
+BEGIN Near("::1"); Near("[::1]"); Near("localhost"); Near("LocalHost."); Near("db.localhost")
+END Local;
+
+PROCEDURE Run*;
+BEGIN
+  Redis.Defaults(plain); plain.nameServers := Peer.NameServer(); ASSERT(Peer.Untouched()); Peer.Scene("Hosts.Order"); Order; Peer.Scene("Hosts.Steps"); Steps; Peer.Scene("Hosts.Once"); Once; Peer.Scene("Hosts.Rules"); Rules; Peer.Scene("Hosts.Protected"); Protected; Peer.Scene("Hosts.Local"); Local
+END Run;
+END Hosts.

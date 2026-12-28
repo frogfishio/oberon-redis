@@ -1,0 +1,54 @@
+MODULE Main;
+(* Count the visits to a page and list the latest visitors. It wants the address of a
+   Redis server as its argument, for example 127.0.0.1, and asks for it if there is none. *)
+IMPORT Redis, C := IO.Console, IO, Process, Text;
+
+PROCEDURE Visit(VAR db: Redis.Client; name: STRING): INTEGER;
+VAR cmd: Redis.Command; reply: Redis.Reply; visits, status: INTEGER;
+BEGIN
+  status := Redis.Increment(db, "demo:visits", 1, visits);
+  IF status = Redis.Ok THEN status := Redis.SetFor(db, "demo:last", name, 3600) END;
+  IF status = Redis.Ok THEN
+    Redis.Start(cmd, "LPUSH"); Redis.Add(cmd, "demo:names"); Redis.Add(cmd, name);
+    status := Redis.Call(db, cmd, reply)
+  END;
+  IF status = Redis.Ok THEN
+    ASSERT(C.PrintLine(name + " is visit " + Text.FromInt(visits)) = IO.Ok)
+  END
+RETURN status
+END Visit;
+
+PROCEDURE Latest(VAR db: Redis.Client): INTEGER;
+VAR cmd: Redis.Command; names: Redis.Reply; name: STRING; i, status: INTEGER;
+BEGIN
+  Redis.Start(cmd, "LRANGE"); Redis.Add(cmd, "demo:names"); Redis.AddInt(cmd, 0); Redis.AddInt(cmd, 9);
+  status := Redis.Call(db, cmd, names);
+  FOR i := 0 TO Redis.Count(names) - 1 DO
+    IF status = Redis.Ok THEN status := Redis.TextAt(names, i, name) END;
+    IF status = Redis.Ok THEN ASSERT(C.PrintLine("seen: " + name) = IO.Ok) END
+  END
+RETURN status
+END Latest;
+
+PROCEDURE Demo(server: STRING);
+VAR db: Redis.Client; last: STRING; status: INTEGER;
+BEGIN
+  DEFER Redis.Close(db);
+  status := Redis.Connect(db, server, 6379);   (* without TLS *)
+  IF status = Redis.Ok THEN status := Visit(db, "Ada") END;
+  IF status = Redis.Ok THEN status := Latest(db) END;
+  IF status = Redis.Ok THEN status := Redis.Get(db, "demo:last", last) END;
+  IF status = Redis.Ok THEN ASSERT(C.PrintLine("last: " + last) = IO.Ok)
+  ELSE ASSERT(C.PrintLine(Redis.Explain(db, status)) = IO.Ok)
+  END
+END Demo;
+
+PROCEDURE main(): INTEGER;
+VAR server: STRING;
+BEGIN
+  IF Process.Argument(0, server) = Process.Ok THEN Demo(server)
+  ELSE ASSERT(C.PrintLine("Which server? Give its address, for example 127.0.0.1.") = IO.Ok)
+  END
+RETURN 0
+END main;
+END Main.

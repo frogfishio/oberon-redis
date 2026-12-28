@@ -1,0 +1,473 @@
+(** A Redis client. Every call that talks to the server waits for its answer, and
+    never longer than the deadline of the connection. *)
+MODULE Redis;
+IMPORT RESP := Redis.RESP, Certificates := TLS.Certificates, Time, Text;
+
+CONST
+  (** It worked. Its value is 0. *)
+  Ok* = RESP.Ok;
+  (** An option, a lifetime, an index or a number that makes no sense. Nothing was sent. *)
+  InvalidRange* = RESP.InvalidRange;
+  (** A command over its limit, which was not sent. Or a reply over its limit, and then the connection is over. *)
+  TooLarge* = RESP.TooLarge;
+  (** The answer is not one that Redis would give. The connection is over. *)
+  Corrupt* = RESP.Corrupt;
+  (** A command that does not give one answer at once, such as SUBSCRIBE. It was not sent. *)
+  Unsupported* = RESP.Unsupported;
+  (** There is no such key, or the reply is null. *)
+  NotFound* = 10;
+  (** The key or the reply holds something else. *)
+  WrongType* = 11;
+  (** The value is not UTF-8. Use the Bytes form of the call. *)
+  NotText* = 12;
+  (** The server refused the command. Message has its words. *)
+  ServerError* = 13;
+  (** The server wants a login, or refused it. *)
+  Denied* = 14;
+  (** Not now: answers are still waiting, nothing is queued, or a transaction is open. *)
+  InvalidState* = 15;
+  (** A command without a name, or with a space in its name. It was not sent. *)
+  Syntax* = 16;
+  (** Neither a numeric address nor a host name, or no valid port. *)
+  InvalidAddress* = 17;
+  (** A password would cross the network unencrypted. It was not sent. *)
+  PlainText* = 18;
+  (** No server took the connection there. *)
+  CannotOpen* = 19;
+  (** There was no answer before the deadline. The connection is over, and Uncertain says how many commands may have
+      run. *)
+  Timeout* = 20;
+  (** The connection broke, now or earlier. Connect again. Uncertain says how many commands may have run. *)
+  Lost* = 21;
+  (** This client was never connected, or is closed. *)
+  Closed* = 22;
+  (** This variable already holds a connection. *)
+  Busy* = 23;
+  (** The system refused memory for a connection. *)
+  NoMemory* = 24;
+  (** The name could not be looked up. Nothing was connected. *)
+  NoHost* = 27;
+  (** TLS failed, and nothing was sent through it. Explain says why: often the certificate, or your own authorities
+      could not be loaded. *)
+  NotSecure* = 28;
+
+  (* What a reply is. *)
+  (** From Kind: there is no value. Reading it gives NotFound. *)
+  Null* = RESP.Null;
+  (** From Kind: a number. Read it with AsInt. *)
+  Integer* = RESP.Integer;
+  (** From Kind: a short text such as OK. Read it with AsText or AsBytes. *)
+  Simple* = RESP.Simple;
+  (** From Kind: a value of any bytes. Read it with AsText or AsBytes. *)
+  Bulk* = RESP.Bulk;
+  (** From Kind: several elements. Read them with Item, TextAt, IntAt or BytesAt. *)
+  Array* = RESP.Array;
+  (** From Kind: one command inside an array failed. Read it with AsError. *)
+  Error* = RESP.Error;
+  (** The most characters that are kept of a message of the server. *)
+  MaxMessage* = 1000;   (* LIMITS.md#message-of-the-server *)
+  (** For Options.longestMillis: no end. *)
+  Unlimited* = 9223372036854775807;
+
+  MostRate = 1000000000;   (* so that rate times time fits a number *)   (* LIMITS.md#sum-in-a-number *)
+
+TYPE
+  (** How to connect. Call Defaults first, and then change what you need.
+      timeoutMillis: the time for each call; looking up the name, connecting and logging in are one. A longer transfer
+      goes on as long as leastRate, in bytes a second, moves in each such time. longestMillis: the call ends after this
+      long, whatever moves.
+      nameServers: numeric addresses with spaces between; if empty, those of the system. database: chosen after the
+      login. user and password: no login if the password is empty. allowPlainPassword: send a password to another
+      machine unencrypted.
+      tls: speak through TLS, to a server that proves its name. roots: whom to trust then. If you never touch it, those
+      whom the system trusts. For a server with a certificate of your own load the file of your authority straight into
+      it: Certificates.LoadFile(path, options.roots, at). If that fails, nobody is trusted and never the system's
+      instead: the call gives NotSecure, also if you did not look at the status of LoadFile. Do not load into another
+      variable and copy it only after success, for then the system's stay. roots without tls does nothing.
+      maxReplyBytes, maxElements and maxSendBytes: the largest reply, the most elements of all arrays in it, and the
+      most bytes of queued commands. *)
+  Options* = RECORD
+    timeoutMillis*: INTEGER;        (* for each call; looking up the name, connecting and logging in are one. A longer
+                                       transfer goes on as long as leastRate moves in each such time *)
+    leastRate*: INTEGER;            (* bytes a second, on average over the time above. maxSendBytes and
+                                       maxReplyBytes at this rate are the longest that a call can take *)
+    longestMillis*: INTEGER;        (* the call ends after this long, whatever moves *)
+    nameServers*: STRING;           (* numeric addresses with spaces between; empty: those of the system *)
+    database*: INTEGER;
+    user*, password*: STRING;       (* no login if the password is empty *)
+    allowPlainPassword*: BOOLEAN;   (* send a password to another machine unencrypted *)
+    tls*: BOOLEAN;                  (* speak through TLS, to a server that proves its name *)
+    roots*: Certificates.List;      (* whom to trust with tls; empty: whom the system trusts *)
+    maxReplyBytes*, maxElements*, maxSendBytes*: INTEGER
+  END;
+
+  (** A connection. Copies are the same connection, and all see it closed. *)
+  Client* = RECORD id, status: INTEGER; message, reason: STRING END;
+
+  (** A command and its arguments. A plain value that can be used again. *)
+  Command* = RECORD name: STRING; data: BYTES; count: INTEGER; over: BOOLEAN END;
+
+  (** An answer. A plain value: keep it, copy it, never close it. *)
+  Reply* = RECORD data, starts: BYTES; kind, at, value: INTEGER END;
+
+  Handle = POINTER TO State;
+
+VAR links: Handle; lastId: INTEGER;
+
+(* Identities are never used twice, so a stale copy finds nothing. *)
+PROCEDURE Find(id: INTEGER): Handle;
+VAR s: Handle;
+BEGIN
+  s := links;
+  WHILE (s # NIL) & (s.id # id) DO s := s.next END
+RETURN s
+END Find;
+
+PROCEDURE Attach(s: Handle; VAR db: Client);
+BEGIN
+  INC(lastId); s.id := lastId; s.next := links; links := s; db.id := s.id
+END Attach;
+
+PROCEDURE Detach(s: Handle);
+VAR p: Handle;
+BEGIN
+  IF links = s THEN links := s.next
+  ELSE
+    p := links;
+    WHILE p.next # s DO p := p.next END;
+    p.next := s.next
+  END;
+  FREE(s)
+END Detach;
+
+(* ---- Connecting ---- *)
+
+(** 5 seconds, 1024 bytes a second for longer transfers, database 0, no login, 64 MiB and 1048576 elements for a reply,
+    64 MiB for the commands waiting to be sent. *)
+PROCEDURE Defaults*(VAR options: Options);
+VAR blank: Options;
+BEGIN
+  options := blank; options.timeoutMillis := 5000; options.leastRate := 1024; options.longestMillis := Unlimited;   (* LIMITS.md#usual-times *)
+  options.maxReplyBytes := 67108864; options.maxElements := 1048576;   (* LIMITS.md#usual-sizes *)
+  options.maxSendBytes := 67108864   (* LIMITS.md#usual-sizes *)
+END Defaults;
+
+PROCEDURE ValidOptions(o: Options): BOOLEAN;
+RETURN (o.timeoutMillis > 0) & (o.timeoutMillis <= Time.MaxWaitMillis) & (o.database >= 0)
+     & (o.leastRate > 0) & (o.leastRate <= MostRate) & (o.longestMillis > 0)
+     & (o.maxReplyBytes > 0) & (o.maxReplyBytes <= RESP.MaxLength)
+     & (o.maxElements >= 0) & (o.maxElements <= RESP.MaxLength)
+     & (o.maxSendBytes > 0) & (o.maxSendBytes <= RESP.MaxLength)
+     & ((LEN(o.user) = 0) OR (LEN(o.password) > 0))
+END ValidOptions;
+
+PROCEDURE Greet(VAR db: Client; s: Handle; o: Options): INTEGER;
+VAR cmd: Command; reply: Reply; status: INTEGER;
+BEGIN
+  status := Ok;
+  IF LEN(o.password) > 0 THEN
+    Start(cmd, "AUTH");
+    IF LEN(o.user) > 0 THEN Add(cmd, o.user) END;
+    Add(cmd, o.password); status := Exchange(db, s, cmd, reply);
+    (* Before Redis 6 a wrong password was a plain ERR. *)
+    IF status = ServerError THEN status := Denied END;
+    IF status = Ok THEN status := Expect(db, s, reply, Simple) END
+  END;
+  IF (status = Ok) & (o.database > 0) THEN
+    Start(cmd, "SELECT"); AddInt(cmd, o.database); status := Exchange(db, s, cmd, reply);
+    IF status = Ok THEN status := Expect(db, s, reply, Simple) END
+  END
+RETURN status
+END Greet;
+
+(** Connect the way options say. address is a numeric IPv4 or IPv6 address or a
+    host name. The addresses of a name are tried in turn until one takes the connection.
+    Without TLS a password goes only to loopback addresses unless the options allow more, and
+    PlainText means that there is no such address. On failure
+    db stays as it was, and Explain gives the server's reason if there was one. *)
+PROCEDURE ConnectWith*(VAR db: Client; address: STRING; port: INTEGER; options: Options): INTEGER;
+VAR old, s: Handle; status: INTEGER; fresh: Client; why: STRING;
+BEGIN
+  old := Find(db.id); db.message := "";
+  IF (old # NIL) & old.open THEN status := Busy
+  ELSIF ~ValidOptions(options) THEN status := InvalidRange
+  ELSIF (port < 1) OR (port > 65535) THEN status := InvalidAddress   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE
+    NEW(s);
+    IF s = NIL THEN status := NoMemory
+    ELSE
+      s.timeout := options.timeoutMillis; s.leastRate := options.leastRate; s.longest := options.longestMillis; s.maxSend := options.maxSendBytes;
+      Limit(s, options.maxReplyBytes, options.maxElements);
+      Begin(s); status := Reach(s, address, port, options);
+      IF status = Ok THEN Attach(s, fresh); status := Greet(fresh, s, options) END;
+      IF status = Ok THEN
+        s.ready := TRUE;
+        IF old # NIL THEN Detach(old) END;
+        db := fresh
+      ELSE
+        HangUp(s); why := s.reason;
+        IF fresh.id # 0 THEN Detach(s) ELSE FREE(s) END;
+        db.message := fresh.message; db.reason := why
+      END
+    END
+  END;
+  db.status := status;
+RETURN status
+END ConnectWith;
+
+(** Connect with the default options, for a server that wants no login. *)
+PROCEDURE Connect*(VAR db: Client; address: STRING; port: INTEGER): INTEGER;
+VAR options: Options;
+BEGIN Defaults(options)
+RETURN ConnectWith(db, address, port, options)
+END Connect;
+
+(** Close the connection. Commands that are queued and not yet sent are dropped.
+    Does nothing to a client that is not connected, so it can be deferred before
+    connecting. *)
+PROCEDURE Close*(VAR db: Client);
+VAR s: Handle; blank: Client;
+BEGIN
+  s := Find(db.id);
+  IF s # NIL THEN HangUp(s); Detach(s) END;
+  db := blank
+END Close;
+
+(* ---- Any command ---- *)
+
+(* The state for a call, or why there is none. *)
+PROCEDURE Live(VAR db: Client; VAR s: Handle): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  s := Find(db.id); db.message := "";
+  IF s = NIL THEN status := Closed
+  ELSIF ~s.open THEN status := Lost
+  ELSE status := Ok END
+RETURN status
+END Live;
+
+(** Send cmd and wait for its answer. An error from the server gives ServerError,
+    WrongType or Denied. reply changes only on Ok. *)
+PROCEDURE Call*(VAR db: Client; cmd: Command; VAR reply: Reply): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  status := Live(db, s);
+  IF status = Lost THEN s.uncertain := 0  (* this command did not run *)
+  ELSIF (status = Ok) & (s.pending > 0) THEN status := InvalidState
+  END;
+  IF status = Ok THEN status := Exchange(db, s, cmd, reply) END;
+  db.status := status
+RETURN status
+END Call;
+
+(* A call whose answer is of one kind, or null for a bulk string. *)
+PROCEDURE Typed(VAR db: Client; cmd: Command; kind: INTEGER; VAR reply: Reply): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Call(db, cmd, reply);
+  IF status = Ok THEN status := Expect(db, Find(db.id), reply, kind); db.status := status END
+RETURN status
+END Typed;
+
+(** Add cmd to the pipeline. Nothing is sent before the first Receive. *)
+PROCEDURE Queue*(VAR db: Client; cmd: Command): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  status := Live(db, s);
+  IF status = Lost THEN s.uncertain := 0
+  ELSIF status = Ok THEN status := Submit(s, cmd)
+  END;
+  db.status := status
+RETURN status
+END Queue;
+
+(** The answer to the oldest queued command that has none yet. Sends what is
+    queued first. An error from the server is the answer to that one command, and
+    the next Receive gives the next answer. InvalidState if nothing is queued. *)
+PROCEDURE Receive*(VAR db: Client; VAR reply: Reply): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  status := Live(db, s);
+  IF (status = Ok) & (s.pending = 0) THEN status := InvalidState END;
+  IF status = Ok THEN Begin(s); status := Answer(db, s, reply) END;
+  db.status := status
+RETURN status
+END Receive;
+
+(** How many queued commands still wait for their answer. *)
+PROCEDURE Pending*(db: Client): INTEGER;
+VAR s: Handle; n: INTEGER;
+BEGIN
+  s := Find(db.id);
+  IF s # NIL THEN n := s.pending END
+RETURN n
+END Pending;
+
+(** After the connection broke: how many commands may or may not have run, counted
+    from the first one without an answer. Any later ones were never sent whole and
+    did not run. 0 while the connection works. A later Receive leaves the number
+    alone. A later Call or Queue does nothing but make it 0. *)
+PROCEDURE Uncertain*(db: Client): INTEGER;
+VAR s: Handle; n: INTEGER;
+BEGIN
+  s := Find(db.id);
+  IF s # NIL THEN n := s.uncertain END
+RETURN n
+END Uncertain;
+
+(* ---- Everyday commands ---- *)
+
+PROCEDURE Store(VAR db: Client; key: STRING; value: BYTES; seconds: INTEGER): INTEGER;
+VAR cmd: Command; reply: Reply; status: INTEGER;
+BEGIN
+  Start(cmd, "SET"); Add(cmd, key); AddBytes(cmd, value);
+  IF seconds > 0 THEN Add(cmd, "EX"); AddInt(cmd, seconds) END;
+  status := Typed(db, cmd, Simple, reply)
+RETURN status
+END Store;
+
+(** Set key to value, whatever it held before. It then never expires. *)
+PROCEDURE Set*(VAR db: Client; key, value: STRING): INTEGER;
+RETURN Store(db, key, Text.Encode(value), 0)
+END Set;
+
+(** As Set, for a value of any bytes. *)
+PROCEDURE SetBytes*(VAR db: Client; key: STRING; value: BYTES): INTEGER;
+RETURN Store(db, key, value, 0)
+END SetBytes;
+
+(** As Set, and the server removes the key after that many seconds. *)
+PROCEDURE SetFor*(VAR db: Client; key, value: STRING; seconds: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF seconds < 1 THEN status := InvalidRange
+  ELSE status := Store(db, key, Text.Encode(value), seconds) END
+RETURN status
+END SetFor;
+
+(** Look key up. NotFound if it is not there. value changes only on Ok. *)
+PROCEDURE GetBytes*(VAR db: Client; key: STRING; VAR value: BYTES): INTEGER;
+VAR cmd: Command; reply: Reply; status: INTEGER;
+BEGIN
+  Start(cmd, "GET"); Add(cmd, key); status := Typed(db, cmd, Bulk, reply);
+  IF status = Ok THEN status := AsBytes(reply, value) END
+RETURN status
+END GetBytes;
+
+(** As GetBytes, for text. NotText if the value is not UTF-8. *)
+PROCEDURE Get*(VAR db: Client; key: STRING; VAR value: STRING): INTEGER;
+VAR data: BYTES; status, at: INTEGER;
+BEGIN
+  status := GetBytes(db, key, data);
+  IF (status = Ok) & (Text.Decode(data, value, at) # 0) THEN status := NotText END
+RETURN status
+END Get;
+
+PROCEDURE Ask(VAR db: Client; cmd: Command; VAR value: INTEGER): INTEGER;
+VAR reply: Reply; status: INTEGER;
+BEGIN
+  status := Typed(db, cmd, Integer, reply);
+  IF status = Ok THEN value := reply.value END
+RETURN status
+END Ask;
+
+(** Remove key. NotFound if it is not there. *)
+PROCEDURE Delete*(VAR db: Client; key: STRING): INTEGER;
+VAR cmd: Command; status, n: INTEGER;
+BEGIN
+  Start(cmd, "DEL"); Add(cmd, key); status := Ask(db, cmd, n);
+  IF (status = Ok) & (n = 0) THEN status := NotFound END
+RETURN status
+END Delete;
+
+(** Whether there is something at key. *)
+PROCEDURE Exists*(VAR db: Client; key: STRING; VAR found: BOOLEAN): INTEGER;
+VAR cmd: Command; status, n: INTEGER;
+BEGIN
+  Start(cmd, "EXISTS"); Add(cmd, key); status := Ask(db, cmd, n);
+  IF status = Ok THEN found := n # 0 END
+RETURN status
+END Exists;
+
+(** Add by, which may be negative, to the number at key, and give the result. A key
+    that is not there counts as 0. ServerError if it does not hold a number. *)
+PROCEDURE Increment*(VAR db: Client; key: STRING; by: INTEGER; VAR value: INTEGER): INTEGER;
+VAR cmd: Command;
+BEGIN
+  Start(cmd, "INCRBY"); Add(cmd, key); AddInt(cmd, by)
+RETURN Ask(db, cmd, value)
+END Increment;
+
+(** Let the server remove key after that many seconds. NotFound if it is not there. *)
+PROCEDURE Expire*(VAR db: Client; key: STRING; seconds: INTEGER): INTEGER;
+VAR cmd: Command; status, n: INTEGER;
+BEGIN
+  IF seconds < 1 THEN status := InvalidRange
+  ELSE
+    Start(cmd, "EXPIRE"); Add(cmd, key); AddInt(cmd, seconds); status := Ask(db, cmd, n);
+    IF (status = Ok) & (n = 0) THEN status := NotFound END
+  END
+RETURN status
+END Expire;
+
+(* ---- Explaining ---- *)
+
+(** What the server said about the last call, or nothing. If it repeats a part of a password that went through this
+    connection, only the code of the error is left. The arguments of a command that the server does not know are left
+    out, and so is a line that came only in part. *)
+PROCEDURE Message*(db: Client): STRING;
+RETURN db.message
+END Message;
+
+(** One plain sentence about a status, of this module or of Redis.RESP. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "It worked."
+  | InvalidRange: s := "An option, index or number is outside its range."
+  | TooLarge: s := "A command or a reply is over its limit."
+  | Corrupt: s := "The answer is not a valid Redis reply."
+  | Unsupported: s := "This client does not support that."
+  | NotFound: s := "There is no such key or value."
+  | WrongType: s := "The key or the reply holds another type of value."
+  | NotText: s := "The value is not UTF-8 text."
+  | ServerError: s := "The server refused the command."
+  | Denied: s := "The server refused access."
+  | InvalidState: s := "The call is not allowed now."
+  | Syntax: s := "The command has no name, or a space in its name."
+  | InvalidAddress: s := "The address or the port is not valid."
+  | PlainText: s := "The password would be sent unencrypted."
+  | CannotOpen: s := "No server took the connection."
+  | Timeout: s := "The server did not answer in time."
+  | Lost: s := "The connection to the server is lost."
+  | Closed: s := "The client is not connected."
+  | Busy: s := "This variable already holds a connection."
+  | NoMemory: s := "There is not enough memory."
+  | NotSecure: s := "The connection to the server could not be protected."
+  | NoHost: s := "The host name could not be looked up."
+  | RESP.NeedMore: s := "More input is needed."
+  | RESP.NoSpace: s := "The output does not fit."
+  | RESP.Truncated: s := "The input ended inside a reply."
+  ELSE s := "This is not a Redis status."
+  END
+RETURN s
+END Describe;
+
+(** A text for a log: Describe, and what is known about the last call on db if
+    status came from it. *)
+PROCEDURE Explain*(db: Client; status: INTEGER): STRING;
+VAR s: STRING; n: INTEGER;
+BEGIN
+  s := Describe(status);
+  IF (status # Ok) & (status = db.status) THEN
+    IF LEN(db.message) > 0 THEN s := s + " It said: " + db.message END;
+    IF status = NotSecure THEN s := s + " " + db.reason END;
+    n := Uncertain(db);
+    IF n = 1 THEN s := s + " One command may or may not have run."
+    ELSIF n > 1 THEN s := s + (" " + Text.FromInt(n) + " commands may or may not have run.")
+    END
+  END
+RETURN s
+END Explain;
+END Redis.

@@ -1,0 +1,52 @@
+MODULE Main;
+(* Redis through real TLS, against `openssl s_server` on this computer. *)
+IMPORT Redis, S := Partner, Certificates := TLS.Certificates, Process, IO, IO.Console, Text;
+
+VAR options: Redis.Options; long: STRING;
+
+PROCEDURE Bulk(s: STRING): STRING;
+RETURN "$" + Text.FromInt(LEN(s)) + "\r\n" + s + "\r\n"
+END Bulk;
+
+PROCEDURE Hear(s: STRING); BEGIN S.Hear(Text.Encode(s)) END Hear;
+PROCEDURE Say(s: STRING); BEGIN S.Say(Text.Encode(s)) END Say;
+
+PROCEDURE Serve;
+BEGIN
+  Hear("*3\r\n" + Bulk("AUTH") + Bulk("ann") + Bulk("tidal")); Say("+OK\r\n");
+  Hear("*3\r\n" + Bulk("SET") + Bulk("tide") + Bulk(long)); Say("+OK\r\n");
+  Hear("*2\r\n" + Bulk("GET") + Bulk("tide")); Say(Bulk(long)); S.End
+END Serve;
+
+PROCEDURE Open(VAR db: Redis.Client; host: STRING): INTEGER;
+VAR status, tries, port: INTEGER;
+BEGIN
+  port := S.Start();
+  REPEAT status := Redis.ConnectWith(db, host, port, options) UNTIL (status # Redis.CannotOpen) OR ~S.Again(tries)
+RETURN status
+END Open;
+
+PROCEDURE Print(text: STRING); BEGIN ASSERT(Console.PrintLine(text) = IO.Ok) END Print;
+
+PROCEDURE Tests;
+VAR db: Redis.Client; value: STRING; status: INTEGER; none: Certificates.List;
+BEGIN
+  Redis.Defaults(options); options.timeoutMillis := 20000; options.user := "ann"; options.password := "tidal"; options.tls := TRUE; S.Prepare(options.roots);
+  (* If this fails, the partner ends as well, and first says all it has to say, so that the two do not write at the same time. *)
+  status := Open(db, "127.0.0.1");
+  IF status # Redis.Ok THEN Print("Connecting ended with: " + Redis.Explain(db, status)); Print("The partner heard: " + S.Heard()) END;
+  ASSERT(status = Redis.Ok); (* trusted *)
+  ASSERT(Redis.Set(db, "tide", long) = Redis.Ok);
+  ASSERT(Redis.Get(db, "tide", value) = Redis.Ok); ASSERT(value = long); Redis.Close(db); ASSERT(S.Heard() = "all of it");
+  ASSERT(Open(db, "localhost") = Redis.NotSecure); ASSERT(Redis.Explain(db, Redis.NotSecure) = "The connection to the server could not be protected. The certificate for 127.0.0.1 is not valid for localhost."); ASSERT(S.Heard() = "nothing");
+  options.roots := none; ASSERT(Open(db, "127.0.0.1") = Redis.NotSecure); ASSERT(Text.Contains(Redis.Explain(db, Redis.NotSecure), "is not among the trusted ones")); ASSERT(S.Heard() = "nothing")
+END Tests;
+
+PROCEDURE main(): INTEGER;
+VAR first: STRING;
+BEGIN
+  ASSERT(Text.Repeat("0123456789 and so on until the line is full\n", 10000, long)); ASSERT(Process.Argument(0, first) = Process.Ok);
+  IF first = "serve" THEN Serve ELSE Tests END
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,312 @@
+MODULE Values;
+(* Building commands, refusing them, options, limits and passwords. *)
+IMPORT Redis, Peer, Text;
+
+VAR db: Redis.Client;
+
+PROCEDURE Words(VAR cmd: Redis.Command; line: STRING);
+VAR scan: Text.Scanner; word: STRING;
+BEGIN
+  ASSERT(Text.Fields(line, " ", scan)); ASSERT(Text.NextField(scan, word)); Redis.Start(cmd, word);
+  WHILE Text.NextField(scan, word) DO Redis.Add(cmd, word) END
+END Words;
+
+(* How long the command is on the wire. *)
+PROCEDURE Size(line: STRING): INTEGER;
+VAR scan: Text.Scanner; word: STRING; n, count: INTEGER;
+BEGIN
+  ASSERT(Text.Fields(line, " ", scan));
+  WHILE Text.NextField(scan, word) DO INC(count); INC(n, 5 + LEN(Text.FromInt(LEN(word))) + LEN(word)) END
+RETURN 3 + LEN(Text.FromInt(count)) + n
+END Size;
+
+PROCEDURE Refused(line: STRING);
+VAR cmd: Redis.Command; reply: Redis.Reply;
+BEGIN
+  Words(cmd, line); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.Unsupported));
+  ASSERT(Redis.Queue(db, cmd) = Redis.Unsupported); ASSERT(Redis.Pending(db) = 0)
+END Refused;
+
+PROCEDURE Taken(line: STRING; pending: INTEGER);
+VAR cmd: Redis.Command;
+BEGIN Words(cmd, line); ASSERT(Redis.Queue(db, cmd) = Redis.Ok); ASSERT(Redis.Pending(db) = pending)
+END Taken;
+
+(* Commands that would put later answers with the wrong command. *)
+PROCEDURE Refusals;
+BEGIN
+  Peer.Open(db);
+  Refused("SUBSCRIBE a"); Refused("psubscribe a"); Refused("SSUBSCRIBE a"); Refused("UNSUBSCRIBE");
+  Refused("PUNSUBSCRIBE"); Refused("SUNSUBSCRIBE"); Refused("Monitor"); Refused("SYNC"); Refused("PSYNC a 1");
+  Refused("REPLCONF ACK 0"); Refused("HELLO 3"); Refused("QUIT"); Refused("BLPOP a 0"); Refused("BRPOP a 0");
+  Refused("BRPOPLPUSH a b 0"); Refused("BLMOVE a b LEFT LEFT 0"); Refused("BLMPOP 0 1 a LEFT");
+  Refused("BZPOPMIN a 0"); Refused("BZPOPMAX a 0"); Refused("BZMPOP 0 1 a MIN"); Refused("WAIT 1 0");
+  Refused("WAITAOF 1 0 0"); Refused("CLIENT REPLY OFF"); Refused("client reply skip");
+  Refused("XREAD BLOCK 0 STREAMS s 0"); Refused("XREAD COUNT 5 block 0 STREAMS s 0");
+  Refused("XREADGROUP BLOCK 0 GROUP g c STREAMS s 0"); Refused("XREADGROUP COUNT 1 NOACK block 0 GROUP g c STREAMS s 0"); Refused("XREADGROUP GROUP g c BLOCK 0 STREAMS s 0"); Refused("XREADGROUP GROUP block streams COUNT 1 BLOCK 0 STREAMS s 0");
+  Taken("XREAD COUNT 5 STREAMS BLOCK 0", 1); Taken("XREAD STREAMS s 0", 2);
+  Taken("XREADGROUP GROUP BLOCK BLOCK STREAMS s 0", 3); Taken("CLIENT ID", 4); Taken("CLIENT", 5);
+  Taken("XREAD", 6); Taken("PUBLISH SUBSCRIBE MONITOR", 7); Taken("LPOP BLPOP", 8);
+  (* None of all that was sent. *)
+  Peer.HearAll; Peer.Go; Redis.Close(db); ASSERT(Peer.Heard() = "")
+END Refusals;
+
+PROCEDURE Commands;
+VAR cmd, copy: Redis.Command; reply: Redis.Reply; text: STRING;
+BEGIN
+  Peer.Open(db);
+  ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.Syntax));
+  Redis.Start(cmd, ""); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.Syntax));
+  Redis.Start(cmd, "CONFIG GET"); ASSERT(Redis.Queue(db, cmd) = Redis.Syntax);
+  (* Text in an argument stays one argument. A command is a value: it can be
+     copied, changed and sent again. *)
+  Redis.Start(cmd, "Echo"); copy := cmd; Redis.Add(cmd, "a b\r\n$1\r\n"); Redis.AddInt(copy, -12);
+  Peer.Answer(29, "+a\r\n"); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.Ok));
+  ASSERT(Peer.Heard() = "*2\r\n$4\r\nEcho\r\n$9\r\na b\r\n$1\r\n\r\n");
+  Peer.Answer(23, "$1\r\nb\r\n"); ASSERT(Peer.Is(Redis.Call(db, copy, reply), Redis.Ok));
+  ASSERT(Peer.Heard() = "*2\r\n$4\r\nEcho\r\n$3\r\n-12\r\n");
+  (* A failed read leaves the variable alone. *)
+  text := "old"; ASSERT((Redis.TextAt(reply, 0, text) = Redis.WrongType) & (text = "old"));
+  ASSERT((Redis.AsError(reply, text) = Redis.WrongType) & (text = "old"));
+  Redis.Close(db)
+END Commands;
+
+(* A command with a million arguments is refused, not cut short. *)
+PROCEDURE TooMany;
+VAR cmd: Redis.Command; reply: Redis.Reply; i: INTEGER;
+BEGIN
+  Peer.Open(db); Redis.Start(cmd, "DEL"); FOR i := 1 TO 1048575 DO Redis.Add(cmd, "") END;
+  ASSERT(Redis.Queue(db, cmd) = Redis.Ok); Redis.Add(cmd, "");
+  ASSERT(Redis.Queue(db, cmd) = Redis.TooLarge); ASSERT(Redis.Pending(db) = 1);
+  Redis.Start(cmd, "PING"); ASSERT(Redis.Queue(db, cmd) = Redis.Ok); Redis.Close(db)
+END TooMany;
+
+PROCEDURE Sends;
+VAR o: Redis.Options; reply: Redis.Reply; cmd: Redis.Command;
+BEGIN
+  (* PING takes 14 bytes. *)
+  Redis.Defaults(o); o.maxSendBytes := 27; Peer.OpenWith(db, o); Redis.Start(cmd, "PING");
+  ASSERT(Redis.Queue(db, cmd) = Redis.Ok); ASSERT(Redis.Queue(db, cmd) = Redis.TooLarge); Redis.Close(db);
+  Redis.Defaults(o); o.maxSendBytes := 28; Peer.OpenWith(db, o); Redis.Start(cmd, "PING");
+  ASSERT(Redis.Queue(db, cmd) = Redis.Ok); ASSERT(Redis.Queue(db, cmd) = Redis.Ok);
+  ASSERT(Redis.Queue(db, cmd) = Redis.TooLarge); ASSERT(Redis.Pending(db) = 2);
+  Peer.Answer(28, ":1\r\n:2\r\n"); ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Ok));
+  (* Room again, once they are sent. *)
+  ASSERT(Redis.Queue(db, cmd) = Redis.Ok); ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Ok));
+  ASSERT(Peer.Heard() = "*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPING\r\n"); Redis.Close(db)
+END Sends;
+
+(* An answer over a limit ends the connection. One at the limit is fine. *)
+PROCEDURE Sized(bytes, elements: INTEGER; answer: STRING; want: INTEGER);
+VAR o: Redis.Options; reply: Redis.Reply; cmd: Redis.Command;
+BEGIN
+  Peer.Scene("Values.Sized, " + answer);
+  Redis.Defaults(o); o.maxReplyBytes := bytes; o.maxElements := elements; Peer.OpenWith(db, o);
+  Redis.Start(cmd, "PING"); Peer.Answer(14, answer); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), want));
+  ASSERT(LEN(Peer.Heard()) = 14);
+  IF want = Redis.Ok THEN ASSERT(Redis.Queue(db, cmd) = Redis.Ok)
+  ELSE ASSERT(Redis.Uncertain(db) = 1); ASSERT(Redis.Queue(db, cmd) = Redis.Lost); ASSERT(Redis.Kind(reply) = Redis.Null)
+  END;
+  Redis.Close(db)
+END Sized;
+
+PROCEDURE Options;
+VAR o: Redis.Options;
+
+  PROCEDURE Bad;
+  BEGIN ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.InvalidRange)); Redis.Defaults(o)
+  END Bad;
+
+BEGIN
+  Redis.Defaults(o);
+  o.timeoutMillis := 0; Bad; o.timeoutMillis := 2147483648; Bad; o.leastRate := 0; Bad; o.leastRate := 1000000001; Bad; o.longestMillis := 0; Bad; o.database := -1; Bad;
+  o.maxReplyBytes := 0; Bad; o.maxReplyBytes := 2147483648; Bad; o.maxElements := -1; Bad;
+  o.maxElements := 2147483648; Bad; o.maxSendBytes := 0; Bad; o.maxSendBytes := 2147483648; Bad;
+  o.user := "u"; Bad
+END Options;
+
+PROCEDURE Addresses;
+VAR copy: Redis.Client; port: INTEGER;
+
+  PROCEDURE Bad(address: STRING; port: INTEGER);
+  BEGIN ASSERT(Peer.Is(Redis.Connect(db, address, port), Redis.InvalidAddress))
+  END Bad;
+
+BEGIN
+  port := Peer.port;
+  Bad("redis example", port); Bad("192.0.2.300", port); Bad("b\u{FC}cher.example", port); Bad("", port); Bad("127.0.0.1:1", port); Bad("LOCALHOST ", port);
+  Bad("127.0.0.1", 0); Bad("127.0.0.1", -1); Bad("127.0.0.1", 65536);
+  ASSERT(Peer.Is(Redis.Set(db, "k", "v"), Redis.Closed));
+  Peer.Accept; Peer.Go; ASSERT(Peer.Is(Redis.Connect(db, "localhost", port), Redis.Ok));
+  ASSERT(Peer.Is(Redis.Connect(db, "localhost", port), Redis.Busy));
+  copy := db; Peer.Answer(27, "+OK\r\n"); ASSERT(Peer.Is(Redis.Set(copy, "k", "v"), Redis.Ok)); ASSERT(LEN(Peer.Heard()) = 27);
+  Redis.Close(db); ASSERT(Peer.Is(Redis.Set(copy, "k", "v"), Redis.Closed)); 
+  (* Also when the variable holds a new connection. *)
+  Peer.Open(db); ASSERT(Peer.Is(Redis.Set(copy, "k", "v"), Redis.Closed)); Redis.Close(copy); Redis.Close(db)
+END Addresses;
+
+PROCEDURE Login;
+CONST
+  Full = "*3\r\n$4\r\nAUTH\r\n$3\r\nann\r\n$6\r\ns e \u{E9}\r\n";  (* one character is two bytes *)
+  Select = "*2\r\n$6\r\nSELECT\r\n$1\r\n7\r\n";
+  Short = "*2\r\n$4\r\nAUTH\r\n$4\r\ntide\r\n";
+VAR o: Redis.Options; n: INTEGER;
+BEGIN
+  Redis.Defaults(o); o.user := "ann"; o.password := "s e \u{E9}"; o.database := 7;
+  Peer.Accept; Peer.Hear(LEN(Full) + 1); Peer.Say("+OK\r\n"); Peer.Hear(LEN(Select)); Peer.Say("+OK\r\n"); Peer.Go;
+  ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.Ok));
+  ASSERT(Peer.Heard() = Full); ASSERT(Peer.Heard() = Select); Redis.Close(db);
+  Redis.Defaults(o); o.password := "tide"; n := LEN(Short);
+  Peer.Accept; Peer.Answer(n, "-WRONGPASS invalid username-password pair\r\n");
+  ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.Denied)); ASSERT(Peer.Heard() = Short);
+  ASSERT(Redis.Message(db) = "WRONGPASS invalid username-password pair");
+  ASSERT(Redis.Explain(db, Redis.Denied) = "The server refused access. It said: WRONGPASS invalid username-password pair");
+  ASSERT(Peer.Is(Redis.Set(db, "k", "v"), Redis.Closed)); ASSERT(Redis.Message(db) = "");
+  Peer.Accept; Peer.Answer(n, "-ERR invalid password\r\n");
+  ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.Denied));  (* any refusal of the password *)
+  Peer.Accept; Peer.Answer(n, ":1\r\n");
+  ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.Corrupt));
+  o.password := ""; o.database := 99; Peer.Accept; Peer.Answer(24, "-ERR DB index is out of range\r\n");
+  ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.ServerError));
+  ASSERT(Redis.Message(db) = "ERR DB index is out of range"); ASSERT(Peer.Is(Redis.Set(db, "k", "v"), Redis.Closed))
+END Login;
+
+(* A password goes to another machine only if the options say so. The documentation
+   address 192.0.2.1 would give CannotOpen or Timeout if anything were tried. *)
+PROCEDURE Passwords;
+VAR o: Redis.Options; cmd: Redis.Command; reply: Redis.Reply;
+
+  PROCEDURE Far(address: STRING; want: INTEGER);
+  BEGIN ASSERT(Peer.Is(Redis.ConnectWith(db, address, 1, o), want))
+  END Far;
+
+BEGIN
+  Redis.Defaults(o); o.password := "p";
+  Far("0.0.0.0", Redis.PlainText); Far("192.0.2.1", Redis.PlainText); Far("128.0.0.1", Redis.PlainText);
+  Far("126.255.255.255", Redis.PlainText); Far("::2", Redis.PlainText); Far("::", Redis.PlainText);
+  Far("1::1", Redis.PlainText); Far("::ffff:128.0.0.1", Redis.PlainText); Far("::fffe:127.0.0.1", Redis.PlainText);
+  Far("::127.0.0.1", Redis.PlainText); Far("fe80::1", Redis.PlainText);
+  Far("127.0.0.1", Redis.CannotOpen); Far("::1", Redis.CannotOpen); Far("::ffff:127.0.0.1", Redis.CannotOpen);
+  Far("localhost", Redis.CannotOpen);
+  (* 0.0.0.0 reaches this machine on macOS, but is not known to be loopback. The
+     command AUTH is held back there as well. *)
+  Peer.Accept; Peer.Go; ASSERT(Peer.Is(Redis.Connect(db, "0.0.0.0", Peer.port), Redis.Ok));
+  Redis.Start(cmd, "auth"); Redis.Add(cmd, "p"); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.PlainText));
+  ASSERT(Redis.Queue(db, cmd) = Redis.PlainText); Peer.HearAll; Peer.Go; Redis.Close(db); ASSERT(Peer.Heard() = "");
+  o.allowPlainPassword := TRUE; Peer.Accept; Peer.Answer(21, "+OK\r\n");
+  ASSERT(Peer.Is(Redis.ConnectWith(db, "0.0.0.0", Peer.port, o), Redis.Ok)); ASSERT(LEN(Peer.Heard()) = 21);
+  Peer.Answer(21, "+OK\r\n"); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.Ok)); ASSERT(LEN(Peer.Heard()) = 21);
+  Redis.Close(db)
+END Passwords;
+
+PROCEDURE Held(line: STRING);
+VAR cmd: Redis.Command; reply: Redis.Reply;
+BEGIN
+  Words(cmd, line); ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.PlainText));
+  ASSERT(Redis.Queue(db, cmd) = Redis.PlainText); ASSERT(Redis.Pending(db) = 0)
+END Held;
+
+(* Other commands that carry a password. Keys and values that only look like
+   an option do not count. *)
+PROCEDURE Secrets;
+VAR o: Redis.Options;
+BEGIN
+  Peer.Accept; Peer.Go; ASSERT(Peer.Is(Redis.Connect(db, "0.0.0.0", Peer.port), Redis.Ok));
+  Held("CONFIG SET requirepass x"); Held("config set RequirePass x"); Held("CONFIG SET masterauth x");
+  Held("CONFIG SET primaryauth x"); Held("CONFIG SET tls-key-file-pass x"); Held("CONFIG SET tls-client-key-file-pass x");
+  Held("CONFIG SET maxmemory 1 timeout 0 masterauth x"); Held("CONFIG SET requirepass x maxmemory 1");
+  Held("ACL SETUSER ann >x"); Held("acl setuser ann");
+  Held("MIGRATE h 1 k 0 9 AUTH x"); Held("migrate h 1 k 0 9 COPY REPLACE auth2 u x KEYS a");
+  Taken("CONFIG GET requirepass", 1); Taken("CONFIG SET maxmemory requirepass", 2); Taken("CONFIG", 3);
+  Taken("ACL LIST", 4); Taken("ACL", 5); Taken("MIGRATE AUTH 1 AUTH 0 9 COPY KEYS AUTH AUTH2", 6);
+  Taken("SET requirepass AUTH", 7);
+  Peer.HearAll; Peer.Go; Redis.Close(db); ASSERT(Peer.Heard() = "");
+  (* Loopback, or allowed. *)
+  Peer.Open(db); Taken("CONFIG SET requirepass x", 1); Taken("ACL SETUSER ann >x", 2); Taken("MIGRATE h 1 k 0 9 AUTH x", 3);
+  Redis.Close(db); Redis.Defaults(o); o.allowPlainPassword := TRUE;
+  Peer.Accept; Peer.Go; ASSERT(Peer.Is(Redis.ConnectWith(db, "0.0.0.0", Peer.port, o), Redis.Ok));
+  Taken("CONFIG SET requirepass x", 1); Taken("ACL SETUSER ann >x", 2); Taken("MIGRATE h 1 k 0 9 AUTH x", 3);
+  Redis.Close(db)
+END Secrets;
+
+(* A server that repeats what it was told. Its words are for a log, so no password may stand in them, nor a part
+   of one, whether the login was refused, a command, or something later. *)
+PROCEDURE Echoes;
+CONST Word = "s3cretWord"; Gone = "(left out: it may repeat a password)";
+VAR o: Redis.Options; cmd: Redis.Command; reply: Redis.Reply; i, count: INTEGER; line, crowd: STRING;
+
+  (* The slot of the table in Repeats for the four letters that stand for i. *)
+  PROCEDURE Four(i: INTEGER; VAR letters: STRING): INTEGER;
+  VAR k, n, run: INTEGER;
+  BEGIN
+    n := i; letters := "";
+    FOR k := 1 TO 4 DO run := run * 256 + 65 + n MOD 26; letters := letters + STR(CHR(65 + n MOD 26)); n := n DIV 26 END
+  RETURN run * 1103515245 DIV 100000000H MOD 4096
+  END Four;
+
+  PROCEDURE Clean(status: INTEGER; want: STRING);
+  BEGIN
+    ASSERT(Redis.Message(db) = want); ASSERT(Text.EndsWith(Redis.Explain(db, status), " It said: " + want));
+    ASSERT(~Text.Contains(Redis.Explain(db, status), "cret") & ~Text.Contains(Redis.Explain(db, status), "Word"))
+  END Clean;
+
+  PROCEDURE Refuses(answer, want: STRING);
+  BEGIN
+    Peer.Scene("Values.Echoes, " + answer); Peer.Accept; Peer.Hear(1); Peer.Say("-" + answer + "\r\n"); Peer.Go;
+    ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.Denied)); Clean(Redis.Denied, want); Peer.Settle
+  END Refuses;
+
+  PROCEDURE Later(command, answer, want: STRING);
+  BEGIN
+    Peer.Scene("Values.Echoes, " + command); Words(cmd, command); Peer.Hear(Size(command)); Peer.Say("-" + answer + "\r\n"); Peer.Go; ASSERT(Peer.Is(Redis.Call(db, cmd, reply), Redis.ServerError)); Clean(Redis.ServerError, want)
+  END Later;
+
+BEGIN
+  Redis.Defaults(o); o.user := "ada"; o.password := Word;
+  Refuses("ERR unknown command 'AUTH', with args beginning with: 'ada' 's3cretWord'", "ERR " + Gone);
+  Refuses("ERR unknown command 'AUTH', with args beginning with: 'ada' 's3cre", "ERR " + Gone); Refuses("s3cretWord", Gone); Refuses("ERR s3c\u{E9} retWo", "ERR " + Gone);
+  Refuses("ERR no login for ada, s3c", "ERR no login for ada, s3c");   (* three characters are chance *)
+  ASSERT(Text.Repeat("x", 990, line)); Refuses("ERR " + (line + Word), "ERR " + Gone);
+  (* A long text is told, unless it is made to fill one slot: 17 runs that share it, or only 16. *)
+  line := ""; FOR i := 100 TO 330 DO line := line + (" " + Text.FromInt(i)) END; Refuses("ERR" + line, "ERR" + line);
+  WHILE count < 17 DO
+    IF Four(i, line) = 7 THEN INC(count); IF count = 17 THEN Refuses("ERR" + crowd, "ERR" + crowd) END; crowd := crowd + (" " + line) END;
+    INC(i)
+  END;
+  Refuses("ERR" + crowd, "ERR " + Gone);
+  o.user := ""; o.password := "p7"; Refuses("ERR no p7", "ERR " + Gone); Refuses("ERR no p", "ERR no p");
+  (* The password of the login is known as long as the connection. *)
+  o.password := Word; Peer.Accept; Peer.Hear(Size("AUTH s3cretWord")); Peer.Say("+OK\r\n"); Peer.Go; ASSERT(Peer.Is(Redis.ConnectWith(db, "127.0.0.1", Peer.port, o), Redis.Ok));
+  Later("GET k", "ERR you are s3cretWord", "ERR " + Gone); Later("GET k", "ERR not now", "ERR not now");
+  Later("AUTH ann hidden", "ERR what is hidden", "ERR " + Gone); Later("CONFIG SET maxmemory 1000 requirepass 5ecure", "ERR maxmemory 5ecure", "ERR " + Gone);
+  Later("CONFIG SET maxmemory 1000 timeout 7", "ERR maxmemory 1000", "ERR maxmemory 1000");
+  Later("ACL SETUSER ann on >gull +@all", "ERR modifier '>gull'", "ERR " + Gone); Later("ACL SETUSER ann +@none", "ERR modifier '+@none': Unknown", "ERR modifier '+@none': Unknown");
+  Later("MIGRATE h 1 k 0 9 AUTH2 bob plover KEYS a", "ERR bob plover", "ERR " + Gone); Later("MIGRATE h 1 k 0 9 COPY AUTH walrus KEYS a", "ERR walrus", "ERR " + Gone);
+  (* A server that says goodbye with it: tests/endless. *)
+  Redis.Close(db);
+  (* As many as are kept, and the last one again. *)
+  Peer.Open(db); Peer.Hear(1001 * Size("AUTH word1000000")); FOR i := 1 TO 1001 DO Peer.Say("+OK\r\n") END; Peer.Go;
+  FOR i := 1 TO 1001 DO Redis.Start(cmd, "AUTH"); Redis.Add(cmd, "word" + Text.FromInt(1000000 + i - i DIV 1001)); ASSERT(Redis.Queue(db, cmd) = Redis.Ok) END;
+  FOR i := 1 TO 1001 DO ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.Ok)) END; Later("GET k", "ERR later", "ERR later"); Redis.Close(db);
+  (* More of them than are kept. *)
+  Peer.Open(db); Peer.Hear(1001 * Size("AUTH word1000000"));
+  FOR i := 1 TO 1001 DO Redis.Start(cmd, "AUTH"); Redis.Add(cmd, "word" + Text.FromInt(1000000 + i)); ASSERT(Redis.Queue(db, cmd) = Redis.Ok); Peer.Say("-ERR later word" + (Text.FromInt(1000000 + i) + "\r\n")) END;
+  Peer.Go; FOR i := 1 TO 1001 DO ASSERT(Peer.Is(Redis.Receive(db, reply), Redis.ServerError)); ASSERT(Redis.Message(db) = Gone) END; Redis.Close(db)
+END Echoes;
+
+PROCEDURE Descriptions;
+VAR i: INTEGER; none: STRING;
+BEGIN
+  none := Redis.Describe(-1);
+  FOR i := 0 TO 24 DO ASSERT((Redis.Describe(i) = none) = (i = 8) OR (i = 9)) END;
+  ASSERT(Redis.Describe(25) = none)
+END Descriptions;
+
+PROCEDURE Run*;
+BEGIN
+  Peer.Scene("Values.Refusals"); Refusals; Peer.Scene("Values.Commands"); Commands; Peer.Scene("Values.TooMany"); TooMany; Peer.Scene("Values.Sends"); Sends; Peer.Scene("Values.Options"); Options; Peer.Scene("Values.Addresses"); Addresses; Peer.Scene("Values.Login"); Login; Peer.Scene("Values.Passwords"); Passwords; Peer.Scene("Values.Secrets"); Secrets; Peer.Scene("Values.Echoes"); Echoes; Peer.Scene("Values.Descriptions"); Descriptions;
+  Sized(20, 0, "$13\r\n0123456789abc\r\n", Redis.Ok); Sized(19, 0, "$13\r\n0123456789abc\r\n", Redis.TooLarge);
+  Sized(100, 2, "*2\r\n:1\r\n:2\r\n", Redis.Ok); Sized(100, 1, "*2\r\n:1\r\n:2\r\n", Redis.TooLarge);
+  Sized(100, 100, "$9223372036854775807\r\n!", Redis.TooLarge)
+END Run;
+END Values.
