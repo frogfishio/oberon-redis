@@ -1,0 +1,251 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "COMMAND",
+      "statement": "Encode a binary GET atomically while reserving FIFO reply credit.",
+      "clients": [
+        "self",
+        "heap"
+      ],
+      "faults": [
+        "get-length",
+        "get-length-heap"
+      ]
+    },
+    {
+      "id": "REPLY",
+      "statement": "Decode fragmented replies in request order, preserving null, empty and error distinctions.",
+      "clients": [
+        "self",
+        "heap"
+      ],
+      "faults": [
+        "null",
+        "fifo",
+        "bulk-limit",
+        "null-heap",
+        "fifo-heap",
+        "bulk-limit-heap"
+      ]
+    },
+    {
+      "id": "CALLER-STORAGE",
+      "statement": "Caller-sized pipeline, nesting and line storage and caller-selected bulk, element and reply budgets govern incremental replies and ordered cancellation without hidden legacy ceilings.",
+      "clients": [
+        "storage"
+      ],
+      "faults": [
+        "storage-fifo",
+        "storage-policy",
+        "get-verb-limit",
+        "storage-depth",
+        "storage-line"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "heap",
+      "package": "tests/heap",
+      "profiles": [
+        "heap-free"
+      ]
+    },
+    {
+      "id": "storage",
+      "package": "tests/heap",
+      "main": "tests/heap/Storage.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "get-length",
+      "file": "src/Redis.ob",
+      "client": "self",
+      "old": "dst[8] := 71",
+      "new": "dst[8] := 72",
+      "caught": {
+        "at": "packet[8] = 71"
+      }
+    },
+    {
+      "id": "null",
+      "file": "src/Redis.ob",
+      "client": "self",
+      "old": "event.kind := Null",
+      "new": "event.kind := BulkEnd",
+      "caught": {
+        "at": "e.kind = R.Null"
+      }
+    },
+    {
+      "id": "fifo",
+      "file": "src/Redis.ob",
+      "client": "self",
+      "old": "event.id := queue[c.head].id",
+      "new": "event.id := queue[c.head].id; IF c.prefix = 58 THEN event.id := 0 END",
+      "caught": {
+        "at": "(e.id = 1) & (e.kind = R.Integer)"
+      }
+    },
+    {
+      "id": "bulk-limit",
+      "file": "src/Redis.ob",
+      "client": "self",
+      "old": "(n > c.bulkLimit)",
+      "new": "(n > c.bulkLimit + 1)",
+      "caught": {
+        "at": "R.Feed(c, oversize, 0, LEN(oversize), consumed, e) = R.Corrupt"
+      }
+    },
+    {
+      "id": "get-length-heap",
+      "file": "src/Redis.ob",
+      "client": "heap",
+      "old": "dst[8] := 71",
+      "new": "dst[8] := 72",
+      "caught": {
+        "at": "packet[8] = 71"
+      }
+    },
+    {
+      "id": "null-heap",
+      "file": "src/Redis.ob",
+      "client": "heap",
+      "old": "event.kind := Null",
+      "new": "event.kind := BulkEnd",
+      "caught": {
+        "at": "e.kind = R.Null"
+      }
+    },
+    {
+      "id": "fifo-heap",
+      "file": "src/Redis.ob",
+      "client": "heap",
+      "old": "event.id := queue[c.head].id",
+      "new": "event.id := queue[c.head].id; IF c.prefix = 58 THEN event.id := 0 END",
+      "caught": {
+        "at": "(e.id = 1) & (e.kind = R.Integer)"
+      }
+    },
+    {
+      "id": "bulk-limit-heap",
+      "file": "src/Redis.ob",
+      "client": "heap",
+      "old": "(n > c.bulkLimit)",
+      "new": "(n > c.bulkLimit + 1)",
+      "caught": {
+        "at": "R.Feed(c, oversize, 0, LEN(oversize), consumed, e) = R.Corrupt"
+      }
+    },
+    {
+      "id": "storage-fifo",
+      "file": "src/Redis.ob",
+      "client": "storage",
+      "old": "event.id := queue[c.head].id",
+      "new": "event.id := 0",
+      "caught": {
+        "at": "ELSE ASSERT((rc = R.Ok) & (e.kind = R.Integer) & (e.id = i) & (e.value = 1)) END"
+      }
+    },
+    {
+      "id": "storage-policy",
+      "file": "src/Redis.ob",
+      "client": "storage",
+      "old": "(c.bytes = c.byteLimit)",
+      "new": "(c.bytes > c.byteLimit)",
+      "caught": {
+        "at": "ASSERT((R.FeedWith(state, queue, stack, line, wire, 0, 21, n, e) = R.Corrupt) & (n = 20) & (e.kind = 99));"
+      }
+    },
+    {
+      "id": "get-verb-limit",
+      "file": "src/Redis.ob",
+      "client": "storage",
+      "old": " OR (c.bulkLimit < 3)",
+      "new": "",
+      "caught": {
+        "at": "ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.InvalidInput);"
+      }
+    },
+    {
+      "id": "storage-depth",
+      "file": "src/Redis.ob",
+      "client": "storage",
+      "old": "ELSIF c.depth = c.stackSize THEN c.bad := TRUE",
+      "new": "ELSIF c.depth = 8 THEN c.bad := TRUE",
+      "caught": {
+        "at": "ELSE ASSERT((rc = R.NeedInput) & (n = 1) & (events <= 12)) END"
+      }
+    },
+    {
+      "id": "storage-line",
+      "file": "src/Redis.ob",
+      "client": "storage",
+      "old": "(c.lineLen = c.lineSize)",
+      "new": "(c.lineLen = 256)",
+      "caught": {
+        "at": "ASSERT((rc = R.NeedInput) & (n = 1)); INC(pos, n)"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  },
+  "borrowed": [],
+  "unnoticed": [],
+  "performance": [
+    {
+      "id": "get",
+      "statement": "Encode bounded GET commands into caller buffers.",
+      "package": "benchmarks",
+      "unit": "thousand commands",
+      "small": 100,
+      "large": 400,
+      "at_least": 100,
+      "memory_kb": 4000
+    }
+  ],
+  "jobs": [
+    {
+      "id": "get",
+      "ask": "Encode GET for key A and print ready on success.",
+      "input": "",
+      "expect": "ready"
+    },
+    {
+      "id": "credit",
+      "ask": "Fill the pending queue and print full when another request is refused.",
+      "input": "",
+      "expect": "full"
+    },
+    {
+      "id": "null",
+      "ask": "Decode a null bulk reply for one request and print null.",
+      "input": "",
+      "expect": "null"
+    },
+    {
+      "id": "owned-fifo",
+      "ask": "Use caller-owned Redis pipeline and decoder storage to enqueue two GET requests, cancel the first, feed two integer replies, and print the second request ID and value.",
+      "input": ":1\r\n:2\r\n",
+      "expect": "2 2"
+    }
+  ]
+}

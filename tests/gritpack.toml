@@ -1,0 +1,9 @@
+[package]
+name = "@oberon/test-redis"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+files = ["src/**"]
+
+[dependencies]
+"@oberon/redis" = "=0.1.0"

@@ -1,0 +1,351 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Bounded binary RESP2 requests and incremental replies. *)
+MODULE Redis;
+CONST
+  Ok* = 0; NeedInput* = 1; Full* = 2; NoSpace* = 3; InvalidInput* = 4; Corrupt* = 5; Closed* = 6;
+  BeginArray* = 1; EndArray* = 2; Integer* = 3; BulkStart* = 4; BytesPart* = 5; BulkEnd* = 6;
+  Null* = 7; Simple* = 8; ServerError* = 9;
+  QueueLimit = 16; DepthLimit = 8; LineLimit = 256; BulkLimit = 1048576; ElementLimit = 4096; ReplyLimit = 2097152; (* LIMITS.md#legacy-capacities *)
+TYPE
+  (** One queue slot; contents are private to the pipeline. *)
+  Slot* = RECORD id: INTEGER; cancelled: BOOLEAN END;
+  (** Compact pipeline state; the supplied storage stays caller-owned. *)
+  State* = RECORD
+    head, pending, next, mode, prefix, lineLen, remaining, depth, endCount, bytes: INTEGER;
+    queueSize, stackSize, lineSize, bulkLimit, elementLimit, byteLimit: INTEGER;
+    bad, discard, complete, initialized, legacy: BOOLEAN
+  END;
+  (** One decoded event; Simple and ServerError bytes remain in caller line. *)
+  View* = RECORD kind*, id*, value*, start*, count*: INTEGER END;
+  (** Legacy event with copied line text. LIMITS.md#legacy-capacities *)
+  Event* = RECORD kind*, id*, value*, start*, count*: INTEGER; text*: ARRAY LineLimit OF BYTE END;
+  (** Legacy fixed-storage pipeline and decoder. LIMITS.md#legacy-capacities *)
+  Client* = RECORD core: State; queue: ARRAY QueueLimit OF Slot;
+    stack: ARRAY DepthLimit OF INTEGER; line: ARRAY LineLimit OF BYTE
+  END;
+
+(** Initialize a caller-storage pipeline; invalid policy preserves state. *)
+PROCEDURE InitWith*(VAR c: State; VAR queue: ARRAY OF Slot; VAR stack: ARRAY OF INTEGER;
+                    VAR line: ARRAY OF BYTE; bulkLimit, elementLimit, byteLimit: INTEGER): BOOLEAN;
+VAR fresh: State; ok: BOOLEAN;
+BEGIN
+  ok := (bulkLimit >= 0) & (elementLimit >= 0) & (byteLimit >= 0);
+  IF ok THEN
+    fresh.initialized := TRUE; fresh.next := 1;
+    fresh.queueSize := LEN(queue); fresh.stackSize := LEN(stack); fresh.lineSize := LEN(line);
+    fresh.bulkLimit := bulkLimit; fresh.elementLimit := elementLimit; fresh.byteLimit := byteLimit; c := fresh
+  END
+RETURN ok END InitWith;
+
+(* Set the legacy capacities on a zero-initialized Client without resetting it. *)
+PROCEDURE Legacy(VAR c: Client);
+BEGIN
+  IF ~c.core.initialized THEN
+    c.core.initialized := TRUE; c.core.legacy := TRUE; c.core.queueSize := QueueLimit; c.core.stackSize := DepthLimit;
+    c.core.lineSize := LineLimit; c.core.bulkLimit := BulkLimit; c.core.elementLimit := ElementLimit; c.core.byteLimit := ReplyLimit
+  END
+END Legacy;
+
+(** Reset the legacy pipeline. *)
+PROCEDURE Init*(VAR c: Client);
+VAR ok: BOOLEAN;
+BEGIN ok := InitWith(c.core, c.queue, c.stack, c.line, BulkLimit, ElementLimit, ReplyLimit); c.core.legacy := TRUE END Init;
+
+(* Add a ring offset without overflowing even for very large arrays. *)
+PROCEDURE SlotAt(head, offset, size: INTEGER): INTEGER;
+VAR pos: INTEGER;
+BEGIN
+  IF offset >= size - head THEN pos := offset - (size - head) ELSE pos := head + offset END
+RETURN pos END SlotAt;
+
+(* Count base-10 digits for a nonnegative value. LIMITS.md#integer-representation *)
+PROCEDURE Digits(n: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN k := 1; WHILE n >= 10 DO n := n DIV 10; INC(k) END
+RETURN k END Digits;
+(* Write a nonnegative decimal value into a preflighted span. *)
+PROCEDURE Decimal(n: INTEGER; VAR dst: ARRAY OF BYTE; pos, digits: INTEGER);
+BEGIN WHILE digits > 0 DO DEC(digits); dst[pos + digits] := 48 + n MOD 10; n := n DIV 10 END END Decimal;
+(* Validate and encode one GET before reserving a reply slot. LIMITS.md#resp-framing LIMITS.md#integer-representation *)
+PROCEDURE GetCore(VAR c: State; VAR queue: ARRAY OF Slot; key: ARRAY OF BYTE; start, count: INTEGER;
+                  VAR dst: ARRAY OF BYTE; VAR used, id: INTEGER): INTEGER;
+VAR rc, d, n, i, slot: INTEGER;
+BEGIN
+  rc := Ok;
+  IF c.bad THEN rc := Closed
+  ELSIF (start < 0) OR (count < 0) OR (start > LEN(key)) OR (count > LEN(key) - start) OR (count > c.bulkLimit) OR (c.bulkLimit < 3) OR (c.elementLimit < 2) THEN rc := InvalidInput
+  ELSIF (c.pending = c.queueSize) OR (c.next = 9223372036854775807) THEN rc := Full
+  ELSE
+    d := Digits(count);
+    IF (c.byteLimit < 18 + d) OR (count > c.byteLimit - (18 + d)) THEN rc := NoSpace
+    ELSE
+      n := 18 + d + count;
+      IF n > LEN(dst) THEN rc := NoSpace
+      ELSE
+        dst[0] := 42; dst[1] := 50; dst[2] := 13; dst[3] := 10;
+        dst[4] := 36; dst[5] := 51; dst[6] := 13; dst[7] := 10;
+        dst[8] := 71; dst[9] := 69; dst[10] := 84; dst[11] := 13; dst[12] := 10;
+        dst[13] := 36; Decimal(count, dst, 14, d); dst[14 + d] := 13; dst[15 + d] := 10;
+        FOR i := 0 TO count - 1 DO dst[16 + d + i] := key[start + i] END;
+        dst[16 + d + count] := 13; dst[17 + d + count] := 10;
+        used := n; slot := SlotAt(c.head, c.pending, c.queueSize);
+        id := c.next; queue[slot].id := id; queue[slot].cancelled := FALSE; INC(c.next); INC(c.pending)
+      END
+    END
+  END
+RETURN rc END GetCore;
+
+(* Validate every command slice and the whole wire size before writing. LIMITS.md#resp-framing LIMITS.md#integer-representation *)
+PROCEDURE CommandCore(VAR c: State; VAR queue: ARRAY OF Slot; data: ARRAY OF BYTE; offsets, lengths: ARRAY OF INTEGER;
+                      count: INTEGER; VAR dst: ARRAY OF BYTE; VAR used, id: INTEGER): INTEGER;
+VAR rc, i, n, d, j, p, slot, length, overhead: INTEGER;
+BEGIN
+  rc := Ok; n := 0;
+  IF c.bad THEN rc := Closed
+  ELSIF (count <= 0) OR (count > c.elementLimit) OR (count > LEN(offsets)) OR (count > LEN(lengths)) THEN rc := InvalidInput
+  ELSIF (c.pending = c.queueSize) OR (c.next = 9223372036854775807) THEN rc := Full
+  ELSE
+    n := 3 + Digits(count); IF n > c.byteLimit THEN rc := NoSpace END;
+    i := 0;
+    WHILE (i < count) & (rc = Ok) DO
+      length := lengths[i];
+      IF (offsets[i] < 0) OR (length < 0) OR (offsets[i] > LEN(data)) OR (length > LEN(data) - offsets[i]) OR (length > c.bulkLimit) THEN rc := InvalidInput
+      ELSE
+        overhead := 5 + Digits(length);
+        IF (overhead > c.byteLimit - n) OR (length > c.byteLimit - n - overhead) THEN rc := NoSpace
+        ELSE n := n + overhead + length END
+      END;
+      INC(i)
+    END;
+    IF (rc = Ok) & (n > LEN(dst)) THEN rc := NoSpace END;
+    IF rc = Ok THEN
+      d := Digits(count); dst[0] := 42; Decimal(count, dst, 1, d);
+      dst[1 + d] := 13; dst[2 + d] := 10; p := 3 + d;
+      FOR i := 0 TO count - 1 DO
+        length := lengths[i]; d := Digits(length); dst[p] := 36;
+        Decimal(length, dst, p + 1, d); p := p + 1 + d;
+        dst[p] := 13; dst[p + 1] := 10; INC(p, 2);
+        FOR j := 0 TO length - 1 DO dst[p + j] := data[offsets[i] + j] END;
+        INC(p, length); dst[p] := 13; dst[p + 1] := 10; INC(p, 2)
+      END;
+      used := p; slot := SlotAt(c.head, c.pending, c.queueSize);
+      id := c.next; queue[slot].id := id; queue[slot].cancelled := FALSE; INC(c.next); INC(c.pending)
+    END
+  END
+RETURN rc END CommandCore;
+
+(* Mark a queued request for discard without shifting the FIFO. *)
+PROCEDURE CancelCore(VAR c: State; VAR queue: ARRAY OF Slot; id: INTEGER): BOOLEAN;
+VAR i, k: INTEGER; ok: BOOLEAN;
+BEGIN ok := FALSE;
+  FOR i := 0 TO c.pending - 1 DO
+    k := SlotAt(c.head, i, c.queueSize);
+    IF queue[k].id = id THEN queue[k].cancelled := TRUE; ok := TRUE END
+  END
+RETURN ok END CancelCore;
+
+(* Complete a value and schedule enclosing array-end events. *)
+PROCEDURE Done(VAR c: State; VAR stack: ARRAY OF INTEGER);
+BEGIN
+  IF c.depth = 0 THEN c.complete := TRUE
+  ELSE
+    DEC(stack[c.depth - 1]);
+    WHILE (c.depth > 0) & (stack[c.depth - 1] = 0) DO
+      DEC(c.depth); INC(c.endCount);
+      IF c.depth > 0 THEN DEC(stack[c.depth - 1]) END
+    END;
+    IF c.depth = 0 THEN c.complete := TRUE END
+  END
+END Done;
+
+(* Parse a signed decimal line without overflow. LIMITS.md#integer-representation *)
+PROCEDURE Number(VAR c: State; line: ARRAY OF BYTE; VAR n: INTEGER): BOOLEAN;
+VAR i, digit, last: INTEGER; neg, ok: BOOLEAN;
+BEGIN
+  i := 0; n := 0; neg := FALSE; ok := c.lineLen > 0;
+  IF ok & (line[0] = 45) THEN neg := TRUE; INC(i)
+  ELSIF ok & (line[0] = 43) THEN INC(i) END;
+  IF i = c.lineLen THEN ok := FALSE END;
+  last := 7; IF neg THEN last := 8 END;
+  WHILE ok & (i < c.lineLen) DO
+    digit := line[i] - 48;
+    IF (digit < 0) OR (digit > 9) OR (n < (-922337203685477580)) OR
+       ((n = (-922337203685477580)) & (digit > last)) THEN ok := FALSE
+    ELSE n := n * 10 - digit END;
+    INC(i)
+  END;
+  IF ok & ~neg THEN n := -n END
+RETURN ok END Number;
+
+(* Consume input until one visible event or a terminal condition. *)
+PROCEDURE FeedCore(VAR c: State; VAR queue: ARRAY OF Slot; VAR stack: ARRAY OF INTEGER; VAR line: ARRAY OF BYTE;
+                   VAR legacyText: ARRAY OF BYTE; src: ARRAY OF BYTE; start, count: INTEGER; VAR consumed: INTEGER; VAR event: View): INTEGER;
+VAR rc, p, stop, b, n, i, before: INTEGER; emit, ok: BOOLEAN;
+BEGIN
+  rc := NeedInput; consumed := 0; p := start; stop := start;
+  IF c.bad THEN rc := Closed
+  ELSIF (start < 0) OR (count < 0) OR (start > LEN(src)) OR (count > LEN(src) - start) THEN rc := InvalidInput
+  ELSIF c.pending = 0 THEN rc := InvalidInput
+  ELSE
+    stop := start + count; emit := FALSE;
+    WHILE ~emit & ~c.bad & (c.pending > 0) & ((p < stop) OR (c.endCount > 0) OR c.complete OR (c.mode = 6)) DO
+      before := p; event.id := queue[c.head].id; c.discard := queue[c.head].cancelled;
+      IF ~c.legacy & (c.endCount = 0) & ~c.complete & (c.mode # 6) & (p < stop) & (c.bytes = c.byteLimit) THEN
+        c.bad := TRUE
+      ELSIF c.endCount > 0 THEN
+        DEC(c.endCount); event.kind := EndArray; emit := TRUE
+      ELSIF c.complete THEN
+        c.complete := FALSE; c.head := SlotAt(c.head, 1, c.queueSize); DEC(c.pending);
+        c.bytes := 0
+      ELSIF c.mode = 6 THEN
+        c.mode := 0; event.kind := BulkEnd; Done(c, stack); emit := TRUE
+      ELSIF c.mode = 0 THEN
+        b := src[p]; INC(p); c.prefix := b; c.lineLen := 0;
+        IF (b = 43) OR (b = 45) OR (b = 58) OR (b = 36) OR (b = 42) THEN c.mode := 1 ELSE c.bad := TRUE END
+      ELSIF c.mode = 1 THEN
+        b := src[p]; INC(p);
+        IF b = 13 THEN c.mode := 2
+        ELSIF (b = 10) OR (c.lineLen = c.lineSize) THEN c.bad := TRUE
+        ELSE line[c.lineLen] := b; INC(c.lineLen) END
+      ELSIF c.mode = 2 THEN
+        b := src[p]; INC(p);
+        IF b # 10 THEN c.bad := TRUE
+        ELSIF (c.prefix = 43) OR (c.prefix = 45) THEN
+          event.kind := Simple; IF c.prefix = 45 THEN event.kind := ServerError END;
+          IF ~c.legacy THEN event.start := 0 END; event.count := c.lineLen;
+          IF c.legacy THEN FOR i := 0 TO c.lineLen - 1 DO legacyText[i] := line[i] END END;
+          c.mode := 0; Done(c, stack); emit := TRUE
+        ELSE
+          ok := Number(c, line, n);
+          IF (c.prefix # 58) & (c.lineLen > 0) THEN
+            IF line[0] = 43 THEN ok := FALSE
+            ELSIF (line[0] = 45) & ~((c.lineLen = 2) & (line[1] = 49)) THEN ok := FALSE END
+          END;
+          IF ~ok THEN c.bad := TRUE
+          ELSIF c.prefix = 58 THEN event.kind := Integer; event.value := n; c.mode := 0; Done(c, stack); emit := TRUE
+          ELSIF n = -1 THEN event.kind := Null; c.mode := 0; Done(c, stack); emit := TRUE
+          ELSIF (n < 0) OR ((c.prefix = 36) & (n > c.bulkLimit)) OR ((c.prefix = 42) & (n > c.elementLimit)) THEN c.bad := TRUE
+          ELSIF c.prefix = 36 THEN
+            event.kind := BulkStart; event.value := n; c.remaining := n; c.mode := 3; IF n = 0 THEN c.mode := 4 END; emit := TRUE
+          ELSIF c.depth = c.stackSize THEN c.bad := TRUE
+          ELSE
+            event.kind := BeginArray; event.value := n; emit := TRUE;
+            IF n = 0 THEN INC(c.endCount); Done(c, stack)
+            ELSE stack[c.depth] := n; INC(c.depth) END;
+            c.mode := 0
+          END
+        END
+      ELSIF c.mode = 3 THEN
+        n := stop - p; IF n > c.remaining THEN n := c.remaining END;
+        IF ~c.legacy & (n > c.byteLimit - c.bytes) THEN n := c.byteLimit - c.bytes END;
+        event.kind := BytesPart; event.start := p; event.count := n; INC(p, n); DEC(c.remaining, n);
+        IF c.remaining = 0 THEN c.mode := 4 END; emit := TRUE
+      ELSIF c.mode = 4 THEN
+        IF src[p] # 13 THEN c.bad := TRUE ELSE c.mode := 5 END; INC(p)
+      ELSE
+        IF src[p] # 10 THEN c.bad := TRUE ELSE c.mode := 6 END; INC(p)
+      END;
+      IF (p - before) > c.byteLimit - c.bytes THEN c.bad := TRUE
+      ELSE INC(c.bytes, p - before) END;
+
+      IF c.complete & (c.endCount = 0) & ~c.bad THEN
+        c.complete := FALSE; c.head := SlotAt(c.head, 1, c.queueSize); DEC(c.pending); c.bytes := 0
+      END;
+      IF emit & c.discard THEN emit := FALSE END
+    END;
+    consumed := p - start;
+    IF c.bad THEN rc := Corrupt ELSIF emit THEN rc := Ok END
+  END
+RETURN rc END FeedCore;
+
+(* Close a pipeline and report its first unresolved request. *)
+PROCEDURE FinishCore(VAR c: State; queue: ARRAY OF Slot; VAR firstUnresolved: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  rc := Ok;
+  IF c.pending > 0 THEN firstUnresolved := queue[c.head].id; rc := Corrupt END;
+  c.bad := TRUE
+RETURN rc END FinishCore;
+
+(** Encode GET with a caller-owned queue. On failure dst, used and id stay unchanged. *)
+PROCEDURE GetWith*(VAR c: State; VAR queue: ARRAY OF Slot; key: ARRAY OF BYTE; start, count: INTEGER;
+                   VAR dst: ARRAY OF BYTE; VAR used, id: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~c.initialized OR (LEN(queue) # c.queueSize) THEN rc := InvalidInput
+  ELSE rc := GetCore(c, queue, key, start, count, dst, used, id) END
+RETURN rc END GetWith;
+
+(** Encode a binary command and reserve a caller-owned queue slot. *)
+PROCEDURE CommandWith*(VAR c: State; VAR queue: ARRAY OF Slot; data: ARRAY OF BYTE; offsets, lengths: ARRAY OF INTEGER;
+                       count: INTEGER; VAR dst: ARRAY OF BYTE; VAR used, id: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~c.initialized OR (LEN(queue) # c.queueSize) THEN rc := InvalidInput
+  ELSE rc := CommandCore(c, queue, data, offsets, lengths, count, dst, used, id) END
+RETURN rc END CommandWith;
+
+(** Cancel one outstanding ID without retiring its FIFO position. *)
+PROCEDURE CancelWith*(VAR c: State; VAR queue: ARRAY OF Slot; id: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := FALSE; IF c.initialized & (LEN(queue) = c.queueSize) THEN ok := CancelCore(c, queue, id) END
+RETURN ok END CancelWith;
+
+(** Decode at most one event with caller-owned queue, stack and line storage.
+    Simple and ServerError bytes remain in line until the next FeedWith call;
+    BytesPart spans refer to src. On storage mismatch event and state are unchanged. *)
+PROCEDURE FeedWith*(VAR c: State; VAR queue: ARRAY OF Slot; VAR stack: ARRAY OF INTEGER; VAR line: ARRAY OF BYTE;
+                    src: ARRAY OF BYTE; start, count: INTEGER; VAR consumed: INTEGER; VAR event: View): INTEGER;
+VAR rc: INTEGER; next: View; ignored: ARRAY 1 OF BYTE;
+BEGIN
+  consumed := 0;
+  IF ~c.initialized OR (LEN(queue) # c.queueSize) OR (LEN(stack) # c.stackSize) OR (LEN(line) # c.lineSize) THEN rc := InvalidInput
+  ELSE
+    rc := FeedCore(c, queue, stack, line, ignored, src, start, count, consumed, next);
+    IF rc = Ok THEN event := next END
+  END
+RETURN rc END FeedWith;
+
+(** Close a caller-storage pipeline and report its first unresolved request. *)
+PROCEDURE FinishWith*(VAR c: State; VAR queue: ARRAY OF Slot; VAR firstUnresolved: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~c.initialized OR (LEN(queue) # c.queueSize) THEN rc := InvalidInput
+  ELSE rc := FinishCore(c, queue, firstUnresolved) END
+RETURN rc END FinishWith;
+
+(** Encode GET using the legacy fixed-storage client. *)
+PROCEDURE Get*(VAR c: Client; key: ARRAY OF BYTE; start, count: INTEGER; VAR dst: ARRAY OF BYTE; VAR used, id: INTEGER): INTEGER;
+BEGIN Legacy(c)
+RETURN GetCore(c.core, c.queue, key, start, count, dst, used, id) END Get;
+
+(** Encode a command using the legacy fixed-storage client. *)
+PROCEDURE Command*(VAR c: Client; data: ARRAY OF BYTE; offsets, lengths: ARRAY OF INTEGER;
+                   count: INTEGER; VAR dst: ARRAY OF BYTE; VAR used, id: INTEGER): INTEGER;
+BEGIN Legacy(c)
+RETURN CommandCore(c.core, c.queue, data, offsets, lengths, count, dst, used, id) END Command;
+
+(** Cancel one legacy queued request. *)
+PROCEDURE Cancel*(VAR c: Client; id: INTEGER): BOOLEAN;
+BEGIN Legacy(c)
+RETURN CancelCore(c.core, c.queue, id) END Cancel;
+
+(** Feed the legacy client; Simple and ServerError bytes are copied into event. *)
+PROCEDURE Feed*(VAR c: Client; src: ARRAY OF BYTE; start, count: INTEGER; VAR consumed: INTEGER; VAR event: Event): INTEGER;
+VAR rc: INTEGER; view: View;
+BEGIN
+  Legacy(c); view.kind := event.kind; view.id := event.id; view.value := event.value;
+  view.start := event.start; view.count := event.count;
+  rc := FeedCore(c.core, c.queue, c.stack, c.line, event.text, src, start, count, consumed, view);
+  event.kind := view.kind; event.id := view.id; event.value := view.value;
+  event.start := view.start; event.count := view.count;
+RETURN rc END Feed;
+
+(** Close the legacy pipeline and report its first unresolved ID. *)
+PROCEDURE Finish*(VAR c: Client; VAR firstUnresolved: INTEGER): INTEGER;
+BEGIN Legacy(c)
+RETURN FinishCore(c.core, c.queue, firstUnresolved) END Finish;
+
+END Redis.

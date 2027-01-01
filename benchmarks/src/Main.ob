@@ -1,0 +1,11 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT R := Redis, Process, Text;
+PROCEDURE main(): INTEGER;
+VAR c: R.Client; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE; arg: STRING; n, at, i, used, id: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, n, at) = 0); key[0] := 65;
+  FOR i := 1 TO n * 1000 DO R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok) END
+RETURN 0 END main;
+END Main.

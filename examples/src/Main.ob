@@ -1,0 +1,22 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT R := Redis, IO, Console := IO.Console, Text;
+PROCEDURE main(): INTEGER;
+VAR state: R.State; queue: ARRAY 2 OF R.Slot; stack: ARRAY 2 OF INTEGER;
+    line: ARRAY 16 OF BYTE; data: ARRAY 11 OF BYTE; request: ARRAY 32 OF BYTE;
+    command: ARRAY 12 OF CHAR; offsets, lengths: ARRAY 2 OF INTEGER;
+    reply: ARRAY 5 OF BYTE; event: R.View; used, id, consumed, i: INTEGER;
+BEGIN
+  ASSERT(R.InitWith(state, queue, stack, line, 16, 8, 64));
+  command := "INCRcounter";
+  FOR i := 0 TO 10 DO data[i] := ORD(command[i]) END;
+  offsets[0] := 0; lengths[0] := 4; offsets[1] := 4; lengths[1] := 7;
+  ASSERT(R.CommandWith(state, queue, data, offsets, lengths, 2, request, used, id) = R.Ok);
+  (* A local reply fixture; the application owns transport and timing. *)
+  reply[0] := 58; reply[1] := 52; reply[2] := 50; reply[3] := 13; reply[4] := 10;
+  ASSERT(R.FeedWith(state, queue, stack, line, reply, 0, 5, consumed, event) = R.Ok);
+  ASSERT((consumed = 5) & (event.kind = R.Integer) & (event.id = id));
+  ASSERT(Console.PrintLine(Text.FromInt(event.value)) = IO.Ok)
+RETURN 0 END main;
+END Main.

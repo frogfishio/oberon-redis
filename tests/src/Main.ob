@@ -1,0 +1,190 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT R := Redis;
+PROCEDURE PutAscii(text: STRING; VAR bytes: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN ASSERT(LEN(text) = LEN(bytes)); FOR i := 0 TO LEN(text) - 1 DO bytes[i] := ORD(text[i]) END END PutAscii;
+
+PROCEDURE IntegerMinimum();
+VAR c: R.Client; e: R.Event; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE;
+    input: ARRAY 23 OF BYTE; i, used, id, consumed, rc: INTEGER;
+BEGIN
+  R.Init(c); key[0] := 65; ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii(":-9223372036854775808\r\n", input);
+  FOR i := 0 TO 21 DO rc := R.Feed(c, input, i, 1, consumed, e); ASSERT((rc = R.NeedInput) & (consumed = 1)) END;
+  ASSERT(R.Feed(c, input, 22, 1, consumed, e) = R.Ok);
+  ASSERT((e.kind = R.Integer) & (e.value = -9223372036854775807 - 1));
+  ASSERT(R.Finish(c, id) = R.Ok)
+END IntegerMinimum;
+
+PROCEDURE NegativeLength();
+VAR c: R.Client; e: R.Event; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE;
+    input: ARRAY 5 OF BYTE; used, id, consumed: INTEGER;
+BEGIN
+  R.Init(c); key[0] := 65; ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii("$-0\r\n", input);
+  ASSERT(R.Feed(c, input, 0, LEN(input), consumed, e) = R.Corrupt);
+  ASSERT(R.Finish(c, id) = R.Corrupt); ASSERT(id = 1)
+END NegativeLength;
+
+PROCEDURE Pipeline();
+VAR c: R.Client; e: R.Event; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE;
+    input: ARRAY 22 OF BYTE; used, id, consumed, pos, rc, seen, k: INTEGER;
+BEGIN
+  R.Init(c); key[0] := 65;
+  FOR k := 1 TO 16 DO ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok); ASSERT(id = k) END;
+  ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Full); ASSERT(R.Cancel(c, 2)); ASSERT(~R.Cancel(c, 99));
+  PutAscii(":1\r\n:2\r\n-ERR\r\n:4\r\n:5\r\n", input);
+  pos := 0; seen := 0;
+  WHILE pos < LEN(input) DO
+    rc := R.Feed(c, input, pos, 1, consumed, e); ASSERT(consumed = 1); INC(pos, consumed);
+    IF rc = R.Ok THEN
+      INC(seen);
+      IF seen = 1 THEN ASSERT((e.id = 1) & (e.kind = R.Integer) & (e.value = 1))
+      ELSIF seen = 2 THEN ASSERT((e.id = 3) & (e.kind = R.ServerError))
+      ELSIF seen = 3 THEN ASSERT((e.id = 4) & (e.value = 4))
+      ELSE ASSERT((e.id = 5) & (e.value = 5)) END
+    ELSE ASSERT(rc = R.NeedInput) END
+  END;
+  ASSERT(seen = 4); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok); ASSERT(id = 17);
+  ASSERT(R.Finish(c, id) = R.Corrupt); ASSERT(id = 6)
+END Pipeline;
+
+PROCEDURE Nested();
+VAR c: R.Client; e: R.Event; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE;
+    input: ARRAY 18 OF BYTE; used, id, consumed, pos, rc, kinds, steps: INTEGER;
+BEGIN
+  R.Init(c); key[0] := 65; ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii("*2\r\n$0\r\n\r\n*1\r\n:7\r\n", input);
+  pos := 0; kinds := 0; steps := 0;
+  WHILE (pos < LEN(input)) OR (kinds < 7) DO
+    INC(steps); ASSERT(steps <= 32);
+    rc := R.Feed(c, input, pos, LEN(input) - pos, consumed, e); INC(pos, consumed);
+    ASSERT(rc = R.Ok); INC(kinds);
+    IF kinds = 1 THEN ASSERT(e.kind = R.BeginArray)
+    ELSIF kinds = 2 THEN ASSERT((e.kind = R.BulkStart) & (e.value = 0))
+    ELSIF kinds = 3 THEN ASSERT(e.kind = R.BulkEnd)
+    ELSIF kinds = 4 THEN ASSERT(e.kind = R.BeginArray)
+    ELSIF kinds = 5 THEN ASSERT((e.kind = R.Integer) & (e.value = 7))
+    ELSE ASSERT(e.kind = R.EndArray) END
+  END;
+  ASSERT(R.Finish(c, id) = R.Ok)
+END Nested;
+
+PROCEDURE CommandEncoding();
+VAR c: R.Client; data: ARRAY 4 OF BYTE; offsets, lengths: ARRAY 2 OF INTEGER;
+    dst: ARRAY 32 OF BYTE; short: ARRAY 19 OF BYTE; used, id: INTEGER;
+BEGIN
+  R.Init(c); data[0] := 71; data[1] := 69; data[2] := 84; data[3] := 0;
+  offsets[0] := 0; lengths[0] := 3; offsets[1] := 3; lengths[1] := 1;
+  used := 77; id := 88; short[0] := 99;
+  ASSERT(R.Command(c, data, offsets, lengths, 2, short, used, id) = R.NoSpace);
+  ASSERT((used = 77) & (id = 88) & (short[0] = 99));
+  ASSERT(R.Command(c, data, offsets, lengths, 2, dst, used, id) = R.Ok);
+  ASSERT((used = 20) & (dst[8] = 71) & (dst[17] = 0));
+  ASSERT(R.Finish(c, id) = R.Corrupt); ASSERT(id = 1)
+END CommandEncoding;
+
+PROCEDURE Bulk();
+VAR c: R.Client; e: R.Event; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE;
+    input: ARRAY 9 OF BYTE; used, id, consumed, pos, rc, stage, available, steps: INTEGER;
+BEGIN
+  R.Init(c); key[0] := 65; ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii("$3\r\nabc\r\n", input); pos := 0; stage := 0; steps := 0;
+  WHILE (pos < LEN(input)) OR (stage < 5) DO
+    INC(steps); ASSERT(steps <= 32);
+    available := 1; IF pos = LEN(input) THEN available := 0 END;
+    rc := R.Feed(c, input, pos, available, consumed, e); INC(pos, consumed);
+    IF rc = R.Ok THEN
+      INC(stage);
+      IF stage = 1 THEN ASSERT((e.kind = R.BulkStart) & (e.value = 3))
+      ELSIF stage = 5 THEN ASSERT(e.kind = R.BulkEnd)
+      ELSE ASSERT((e.kind = R.BytesPart) & (e.count = 1)); ASSERT(input[e.start] = 95 + stage) END
+    ELSE ASSERT(rc = R.NeedInput) END
+  END;
+  ASSERT(R.Finish(c, id) = R.Ok)
+END Bulk;
+
+PROCEDURE TooLong();
+VAR c: R.Client; e: R.Event; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE;
+    oversize: ARRAY 10 OF BYTE; used, id, consumed: INTEGER;
+BEGIN
+  R.Init(c); key[0] := 65; ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii("$1048577\r\n", oversize);
+  ASSERT(R.Feed(c, oversize, 0, LEN(oversize), consumed, e) = R.Corrupt)
+END TooLong;
+
+PROCEDURE OverflowAndNoncanonical();
+VAR c: R.Client; e: R.Event; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE;
+    over: ARRAY 22 OF BYTE; bad: ARRAY 6 OF BYTE; used, id, consumed: INTEGER;
+BEGIN
+  key[0] := 65; R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii(":9223372036854775808\r\n", over);
+  ASSERT(R.Feed(c, over, 0, LEN(over), consumed, e) = R.Corrupt);
+  R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii("$-01\r\n", bad);
+  ASSERT(R.Feed(c, bad, 0, LEN(bad), consumed, e) = R.Corrupt)
+END OverflowAndNoncanonical;
+
+PROCEDURE Framing();
+VAR c: R.Client; e: R.Event; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE;
+    bad: ARRAY 4 OF BYTE; partial: ARRAY 3 OF BYTE; nested: ARRAY 36 OF BYTE;
+    used, id, consumed, pos, i: INTEGER;
+BEGIN
+  key[0] := 65; R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii(":1\rX", bad); ASSERT(R.Feed(c, bad, 0, 4, consumed, e) = R.Corrupt);
+  R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii(":1\r", partial); ASSERT(R.Feed(c, partial, 0, 3, consumed, e) = R.NeedInput);
+  ASSERT(R.Finish(c, id) = R.Corrupt); ASSERT(id = 1);
+  R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  FOR i := 0 TO 8 DO
+    nested[i * 4] := 42; nested[i * 4 + 1] := 49; nested[i * 4 + 2] := 13; nested[i * 4 + 3] := 10
+  END;
+  pos := 0;
+  FOR i := 0 TO 7 DO
+    ASSERT(R.Feed(c, nested, pos, LEN(nested) - pos, consumed, e) = R.Ok);
+    ASSERT(e.kind = R.BeginArray); INC(pos, consumed)
+  END;
+  ASSERT(R.Feed(c, nested, pos, LEN(nested) - pos, consumed, e) = R.Corrupt)
+END Framing;
+
+PROCEDURE PlusSigns();
+VAR c: R.Client; e: R.Event; key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE;
+    positive: ARRAY 6 OF BYTE; bare: ARRAY 4 OF BYTE; length: ARRAY 5 OF BYTE;
+    used, id, consumed: INTEGER;
+BEGIN
+  key[0] := 65; R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii(":+42\r\n", positive);
+  ASSERT(R.Feed(c, positive, 0, LEN(positive), consumed, e) = R.Ok);
+  ASSERT((e.kind = R.Integer) & (e.value = 42)); ASSERT(R.Finish(c, id) = R.Ok);
+  R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii(":+\r\n", bare); ASSERT(R.Feed(c, bare, 0, LEN(bare), consumed, e) = R.Corrupt);
+  R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  PutAscii("$+1\r\n", length); ASSERT(R.Feed(c, length, 0, LEN(length), consumed, e) = R.Corrupt);
+  R.Init(c); ASSERT(R.Get(c, key, 0, 1, packet, used, id) = R.Ok);
+  length[0] := 42; ASSERT(R.Feed(c, length, 0, LEN(length), consumed, e) = R.Corrupt)
+END PlusSigns;
+
+PROCEDURE main(): INTEGER;
+VAR c: R.Client; e: R.Event; key: ARRAY 3 OF BYTE; packet: ARRAY 22 OF BYTE;
+  short: ARRAY 21 OF BYTE; reply: ARRAY 5 OF BYTE; used, id, consumed, rc, i: INTEGER;
+BEGIN
+  R.Init(c); key[0] := 65; key[1] := 0; key[2] := 66; used := 77; id := 88; short[0] := 99;
+  ASSERT(R.Get(c, key, 0, 3, short, used, id) = R.NoSpace);
+  ASSERT((used = 77) & (id = 88) & (short[0] = 99));
+  ASSERT(R.Get(c, key, 0, 3, packet, used, id) = R.Ok);
+  ASSERT((used = 22) & (id = 1) & (packet[8] = 71));
+  ASSERT((packet[0] = 42) & (packet[1] = 50) & (packet[2] = 13) & (packet[3] = 10));
+  ASSERT((packet[4] = 36) & (packet[5] = 51) & (packet[6] = 13) & (packet[7] = 10));
+  ASSERT((packet[9] = 69) & (packet[10] = 84) & (packet[11] = 13) & (packet[12] = 10));
+  ASSERT((packet[13] = 36) & (packet[14] = 51) & (packet[15] = 13) & (packet[16] = 10));
+  ASSERT((packet[17] = 65) & (packet[18] = 0) & (packet[19] = 66) & (packet[20] = 13) & (packet[21] = 10));
+  reply[0] := 36; reply[1] := 45; reply[2] := 49; reply[3] := 13; reply[4] := 10;
+  FOR i := 0 TO 3 DO rc := R.Feed(c, reply, i, 1, consumed, e); ASSERT((rc = R.NeedInput) & (consumed = 1)) END;
+  ASSERT(R.Feed(c, reply, 4, 1, consumed, e) = R.Ok);
+  ASSERT((e.kind = R.Null) & (e.id = 1));
+  ASSERT(R.Finish(c, id) = R.Ok);
+  IntegerMinimum(); NegativeLength(); Pipeline(); Nested(); CommandEncoding(); Bulk(); TooLong(); OverflowAndNoncanonical(); Framing(); PlusSigns()
+RETURN 0 END main;
+END Main.

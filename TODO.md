@@ -1,7 +1,6 @@
 # Redis · incremental RESP and ordered pipelines
 
-Phase 6 proposal. Depend on stdlib only. Build a binary-safe RESP2 codec
-first. Keep the optional network client independent of an async scheduler.
+The binary-safe RESP2 codec has fixed-capacity compatibility APIs and caller-owned pipeline, stack and line storage; qualification is pending. Depend on stdlib only. Keep the optional network client independent of an async scheduler.
 Defer RESP3 push messages, pub/sub mode, clustering and credential handling.
 
 ## First use and public surface
@@ -10,7 +9,7 @@ Encode one command at a time into a caller-owned packet. A request ID is
 published only once the complete packet fits and a reply slot is reserved.
 
 ```oberon
-Redis.Init(client, limits);
+Redis.Init(client);
 status := Redis.Get(client, key, 0, used, packet, written, id);
 IF status = Redis.Ok THEN
   pending.start := 0; pending.count := written
@@ -61,3 +60,7 @@ scratch reuse. Copy retained bytes explicitly via Arena.Keep.
 - [ ] Check truncated payload, missing CRLF, nested arrays above depth,
   oversized length and EOF after a partial mutation reply.
 - [ ] Repeat through real loopback with delayed sends and fixed-size rings.
+
+## Oberon Patterns review
+
+The caller-owned pipeline and RESP decoder follow reverse communication: each call reports consumed input and returns at most one borrowed event. The `Storage` client checks split input, cancellation and wrap without shifting FIFO IDs, and retries after rejected storage. Commands use preflight and commit: the client checks that a short packet or policy refusal leaves packet, used count and ID untouched. No new handbook entry is proposed.

@@ -1,0 +1,179 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT R := Redis;
+
+PROCEDURE Pipeline;
+VAR state: R.State; queue: ARRAY 20 OF R.Slot; stack: ARRAY 12 OF INTEGER; line: ARRAY 512 OF BYTE;
+    key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE; short: ARRAY 19 OF BYTE; reply: ARRAY 4 OF BYTE;
+    e: R.View; i, used, id, n, rc: INTEGER;
+BEGIN
+  ASSERT(R.InitWith(state, queue, stack, line, 5000000, 5000, 3000000)); key[0] := 65;
+  used := 77; id := 88; short[0] := 99;
+  ASSERT(R.GetWith(state, queue, key, 0, 1, short, used, id) = R.NoSpace);
+  ASSERT((used = 77) & (id = 88) & (short[0] = 99));
+  FOR i := 1 TO 20 DO
+    ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok); ASSERT(id = i)
+  END;
+  used := 77; id := 88; packet[0] := 99;
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Full);
+  ASSERT((used = 77) & (id = 88) & (packet[0] = 99));
+  ASSERT(R.CancelWith(state, queue, 2)); ASSERT(~R.CancelWith(state, queue, 99));
+  reply[0] := 58; reply[1] := 49; reply[2] := 13; reply[3] := 10;
+  FOR i := 1 TO 5 DO
+    rc := R.FeedWith(state, queue, stack, line, reply, 0, 4, n, e); ASSERT(n = 4);
+    IF i = 2 THEN ASSERT(rc = R.NeedInput)
+    ELSE ASSERT((rc = R.Ok) & (e.kind = R.Integer) & (e.id = i) & (e.value = 1)) END
+  END;
+  FOR i := 21 TO 25 DO ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok); ASSERT(id = i) END;
+  FOR i := 6 TO 25 DO
+    rc := R.FeedWith(state, queue, stack, line, reply, 0, 4, n, e);
+    ASSERT((rc = R.Ok) & (n = 4) & (e.id = i) & (e.value = 1))
+  END;
+  ASSERT(R.FinishWith(state, queue, id) = R.Ok)
+END Pipeline;
+
+PROCEDURE Deep;
+VAR state: R.State; queue: ARRAY 1 OF R.Slot; stack: ARRAY 12 OF INTEGER; line: ARRAY 512 OF BYTE;
+    key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE; wire: ARRAY 52 OF BYTE; e: R.View;
+    i, used, id, pos, n, rc, events, turns, offered: INTEGER;
+BEGIN
+  ASSERT(R.InitWith(state, queue, stack, line, 100, 100, 1000)); key[0] := 65;
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  FOR i := 0 TO 11 DO wire[i*4] := 42; wire[i*4+1] := 49; wire[i*4+2] := 13; wire[i*4+3] := 10 END;
+  wire[48] := 58; wire[49] := 49; wire[50] := 13; wire[51] := 10;
+  pos := 0; events := 0; turns := 0;
+  WHILE (events < 25) & (turns < 100) DO
+    offered := 1; IF pos = LEN(wire) THEN offered := 0 END;
+    rc := R.FeedWith(state, queue, stack, line, wire, pos, offered, n, e); INC(pos, n); INC(turns);
+    IF rc = R.Ok THEN
+      INC(events); ASSERT(e.id = id);
+      IF events <= 12 THEN ASSERT(e.kind = R.BeginArray)
+      ELSIF events = 13 THEN ASSERT((e.kind = R.Integer) & (e.value = 1))
+      ELSE ASSERT(e.kind = R.EndArray) END
+    ELSE ASSERT((rc = R.NeedInput) & (n = 1) & (events <= 12)) END
+  END;
+  ASSERT((events = 25) & (pos = LEN(wire))); ASSERT(R.FinishWith(state, queue, id) = R.Ok)
+END Deep;
+
+PROCEDURE LongLine;
+VAR state: R.State; queue: ARRAY 1 OF R.Slot; stack: ARRAY 2 OF INTEGER; line: ARRAY 300 OF BYTE;
+    key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE; wire: ARRAY 303 OF BYTE; e: R.View;
+    i, used, id, n, rc, pos: INTEGER;
+BEGIN
+  ASSERT(R.InitWith(state, queue, stack, line, 1000, 1000, 1000)); key[0] := 65;
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  wire[0] := 43; FOR i := 1 TO 300 DO wire[i] := 97 + (i MOD 26) END;
+  wire[301] := 13; wire[302] := 10; pos := 0;
+  WHILE pos < 302 DO
+    rc := R.FeedWith(state, queue, stack, line, wire, pos, 1, n, e);
+    ASSERT((rc = R.NeedInput) & (n = 1)); INC(pos, n)
+  END;
+  ASSERT(R.FeedWith(state, queue, stack, line, wire, pos, 1, n, e) = R.Ok);
+  ASSERT((n = 1) & (e.kind = R.Simple) & (e.count = 300));
+  FOR i := 0 TO 299 DO ASSERT(line[i] = 97 + ((i+1) MOD 26)) END;
+  ASSERT(R.FinishWith(state, queue, id) = R.Ok);
+  ASSERT(R.InitWith(state, queue, stack, line, 1000, 1000, 1000));
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  wire[0] := 45;
+  ASSERT(R.FeedWith(state, queue, stack, line, wire, 0, LEN(wire), n, e) = R.Ok);
+  ASSERT((n = LEN(wire)) & (e.kind = R.ServerError) & (e.count = 300));
+  FOR i := 0 TO 299 DO ASSERT(line[i] = 97 + ((i+1) MOD 26)) END;
+  ASSERT(R.FinishWith(state, queue, id) = R.Ok)
+END LongLine;
+
+PROCEDURE Refusals;
+VAR state: R.State; queue: ARRAY 2 OF R.Slot; shortQueue: ARRAY 1 OF R.Slot;
+    stack: ARRAY 4 OF INTEGER; shortStack: ARRAY 3 OF INTEGER;
+    line: ARRAY 300 OF BYTE; shortLine: ARRAY 299 OF BYTE;
+    key: ARRAY 6 OF BYTE; data: ARRAY 4 OF BYTE; offsets, lengths: ARRAY 4 OF INTEGER;
+    packet: ARRAY 32 OF BYTE; wire: ARRAY 303 OF BYTE; e: R.View;
+    used, id, n, rc, i: INTEGER;
+BEGIN
+  key[0] := 65; data[0] := 71; data[1] := 69; data[2] := 84; data[3] := 0;
+  offsets[0] := 0; lengths[0] := 3; offsets[1] := 3; lengths[1] := 1;
+  ASSERT(R.InitWith(state, queue, stack, line, 5, 3, 20));
+  used := 77; id := 88; packet[0] := 99;
+  ASSERT(R.GetWith(state, queue, key, 0, 6, packet, used, id) = R.InvalidInput);
+  ASSERT((used = 77) & (id = 88) & (packet[0] = 99));
+  ASSERT(R.CommandWith(state, queue, data, offsets, lengths, 4, packet, used, id) = R.InvalidInput);
+  ASSERT((used = 77) & (id = 88) & (packet[0] = 99));
+  ASSERT(R.CommandWith(state, queue, data, offsets, lengths, 2, packet, used, id) = R.Ok);
+  ASSERT((used = 20) & (id = 1) & (packet[17] = 0));
+  ASSERT(~R.InitWith(state, queue, stack, line, -1, 3, 20));
+  e.kind := 77; n := 88; wire[0] := 58; wire[1] := 49; wire[2] := 13; wire[3] := 10;
+  ASSERT(R.FeedWith(state, shortQueue, stack, line, wire, 0, 4, n, e) = R.InvalidInput);
+  ASSERT((n = 0) & (e.kind = 77));
+  ASSERT(R.FeedWith(state, queue, shortStack, line, wire, 0, 4, n, e) = R.InvalidInput);
+  ASSERT((n = 0) & (e.kind = 77));
+  ASSERT(R.FeedWith(state, queue, stack, shortLine, wire, 0, 4, n, e) = R.InvalidInput);
+  ASSERT((n = 0) & (e.kind = 77));
+  ASSERT(R.FeedWith(state, queue, stack, line, wire, 0, 4, n, e) = R.Ok);
+  ASSERT((e.id = 1) & (e.value = 1)); ASSERT(R.FinishWith(state, queue, id) = R.Ok);
+  ASSERT(R.InitWith(state, queue, stack, line, 5, 3, 19)); used := 77; id := 88; packet[0] := 99;
+  ASSERT(R.CommandWith(state, queue, data, offsets, lengths, 2, packet, used, id) = R.NoSpace);
+  ASSERT((used = 77) & (id = 88) & (packet[0] = 99));
+  ASSERT(R.InitWith(state, queue, stack, line, 5, 3, 1000));
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  wire[0] := 36; wire[1] := 54; wire[2] := 13; wire[3] := 10;
+  ASSERT(R.FeedWith(state, queue, stack, line, wire, 0, 4, n, e) = R.Corrupt);
+  ASSERT(R.FinishWith(state, queue, id) = R.Corrupt);
+  ASSERT(R.InitWith(state, queue, stack, line, 5, 3, 1000));
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  wire[0] := 42; wire[1] := 52;
+  ASSERT(R.FeedWith(state, queue, stack, line, wire, 0, 4, n, e) = R.Corrupt);
+  ASSERT(R.InitWith(state, queue, stack, shortLine, 5, 3, 1000));
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  wire[0] := 45; FOR i := 1 TO 300 DO wire[i] := 97 END; wire[301] := 13; wire[302] := 10;
+  rc := R.FeedWith(state, queue, stack, shortLine, wire, 0, LEN(wire), n, e);
+  ASSERT((rc = R.Corrupt) & (n = 301));
+  ASSERT(R.FeedWith(state, queue, stack, shortLine, wire, 0, 0, n, e) = R.Closed)
+END Refusals;
+
+PROCEDURE ByteBudget;
+VAR state: R.State; queue: ARRAY 1 OF R.Slot; stack: ARRAY 1 OF INTEGER; line: ARRAY 20 OF BYTE;
+    key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE; wire: ARRAY 21 OF BYTE; e: R.View;
+    used, id, n, i: INTEGER;
+BEGIN
+  key[0] := 65; wire[0] := 43; FOR i := 1 TO 18 DO wire[i] := 97 END;
+  wire[18] := 13; wire[19] := 10;
+  ASSERT(R.InitWith(state, queue, stack, line, 100, 3, 20));
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  ASSERT((R.FeedWith(state, queue, stack, line, wire, 0, 20, n, e) = R.Ok) & (e.count = 17));
+  ASSERT(R.FinishWith(state, queue, id) = R.Ok);
+  ASSERT(R.InitWith(state, queue, stack, line, 100, 3, 20));
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  wire[18] := 97; wire[19] := 13; wire[20] := 10; e.kind := 99;
+  ASSERT((R.FeedWith(state, queue, stack, line, wire, 0, 21, n, e) = R.Corrupt) & (n = 20) & (e.kind = 99));
+  ASSERT(R.FinishWith(state, queue, id) = R.Corrupt)
+END ByteBudget;
+
+(* Caller policy can exceed both legacy RESP element and bulk caps. *)
+PROCEDURE LargePolicy;
+VAR state: R.State; queue: ARRAY 1 OF R.Slot; stack: ARRAY 4 OF INTEGER; line: ARRAY 32 OF BYTE;
+    key: ARRAY 1 OF BYTE; packet: ARRAY 32 OF BYTE; wire: ARRAY 10 OF BYTE;
+    bulk: ARRAY 11 OF CHAR; arrayText: ARRAY 8 OF CHAR; e: R.View; used, id, n, i: INTEGER;
+BEGIN
+  key[0] := 65; used := 77; id := 88; packet[0] := 99;
+  ASSERT(R.InitWith(state, queue, stack, line, 2, 5000, 3000000));
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.InvalidInput);
+  ASSERT(R.GetWith(state, queue, key, 0, 0, packet, used, id) = R.InvalidInput);
+  ASSERT((used = 77) & (id = 88) & (packet[0] = 99));
+  ASSERT(R.InitWith(state, queue, stack, line, 1048577, 5000, 3000000));
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  bulk := "$1048577\r\n"; FOR i := 0 TO 9 DO wire[i] := ORD(bulk[i]) END;
+  ASSERT(R.FeedWith(state, queue, stack, line, wire, 0, 10, n, e) = R.Ok);
+  ASSERT((n = 10) & (e.kind = R.BulkStart) & (e.value = 1048577));
+  ASSERT(R.FinishWith(state, queue, id) = R.Corrupt); ASSERT(id = 1);
+  ASSERT(R.InitWith(state, queue, stack, line, 1048577, 5000, 3000000));
+  ASSERT(R.GetWith(state, queue, key, 0, 1, packet, used, id) = R.Ok);
+  arrayText := "*4097\r\n"; FOR i := 0 TO 6 DO wire[i] := ORD(arrayText[i]) END;
+  ASSERT(R.FeedWith(state, queue, stack, line, wire, 0, 7, n, e) = R.Ok);
+  ASSERT((n = 7) & (e.kind = R.BeginArray) & (e.value = 4097));
+  ASSERT(R.FinishWith(state, queue, id) = R.Corrupt); ASSERT(id = 1)
+END LargePolicy;
+
+PROCEDURE main(): INTEGER;
+BEGIN Pipeline; Deep; LongLine; Refusals; ByteBudget; LargePolicy
+RETURN 0 END main;
+END Main.
